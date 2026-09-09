@@ -35,6 +35,8 @@ structure Config where
 
 structure TlsConfig where
   serverName : Option String := none
+  /-- Coherent client credential snapshot for optional mutual TLS. -/
+  identity : Option _root_.Tls.Identity := none
   alpnProtocols : Array String := #["h2"]
   /-- PEM trust anchors used for certificate-chain validation. Required unless
   `insecureSkipVerification` is explicitly enabled. -/
@@ -645,6 +647,9 @@ private def verifyTlsPeer (session : Http2.Tls.ClientSession)
 def bootstrapTlsAsync (config : Config := {}) (tlsConfig : TlsConfig := {})
     (cancellation? : Option Std.CancellationToken := none) : Async TlsBootstrap := do
   validateConfig config
+  if tlsConfig.identity.isSome &&
+      (tlsConfig.insecureSkipVerification || !tlsConfig.verifyHostname) then
+    throw (IO.userError "TLS client identity requires authenticated peer and hostname verification")
   if !tlsConfig.insecureSkipVerification && tlsConfig.verifyHostname &&
       tlsConfig.verificationName.isNone && tlsConfig.serverName.isNone then
     throw (IO.userError
@@ -669,12 +674,23 @@ def bootstrapTlsAsync (config : Config := {}) (tlsConfig : TlsConfig := {})
       throw (openingCancelledError "TLS connection opening")
     socket.noDelay
     let entropy ← IO.getRandomBytes 96
+    let peerAuth ← if tlsConfig.identity.isNone then pure none else
+      match trustStore?, tlsConfig.verificationName.orElse (fun _ => tlsConfig.serverName) with
+      | some trustStore, some hostname =>
+          pure (some ({
+            trustStore
+            hostname
+            now := (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.toInt
+          } : _root_.Tls.Client.PeerAuthPolicy))
+      | _, _ => throw (IO.userError "TLS client identity requires trust anchors and a peer hostname")
     let clientConfig : _root_.Tls.Client.Config := {
       clientRandom := entropy.extract 0 32
       x25519Private := entropy.extract 32 64
       legacySessionId := entropy.extract 64 96
       serverName := tlsConfig.serverName
       alpnProtocols := tlsConfig.alpnProtocols
+      identity := tlsConfig.identity
+      peerAuth
     }
     let (session, initialInbound) ← Http2.Tls.ClientSession.establishWithLeftover
       socket clientConfig config.readSize cancellation?

@@ -17,6 +17,8 @@ private def expectFailureContains (operation : Async α) (fragment : String) : I
         fail s!"failure did not contain {fragment}: {error}"
 
 private def testSecureDefaultsFailClosed : IO Unit := do
+  unless ({} : Http2.Client.TlsConfig).identity.isNone do
+    fail "client credentials must remain opt-in"
   expectFailureContains
     (Http2.Client.bootstrapTlsAsync (tlsConfig := { serverName := some "localhost" }))
     "trust anchors are required"
