@@ -520,9 +520,6 @@ private def performShutdown (connection : Connection) : Async Unit := do
   discard <| Http2.CancellationToken.cancel connection.stopToken
     (reason := Std.CancellationReason.shutdown)
   discard <| connection.outbound.close.toBaseIO
-  for _ in [:connection.config.writerLimits.maxItems] do
-    let some request ← connection.outbound.tryRecv | break
-    connection.writerBudget.release request.bytes.size
   match connection.tls with
   | some session =>
       joinBackgroundTasks connection
@@ -530,8 +527,14 @@ private def performShutdown (connection : Connection) : Async Unit := do
   | none =>
       joinBackgroundTasks connection
       shutdownSocket connection.socket
+  -- Preserve the bounded opportunity to flush queued terminal frames before
+  -- discarding anything the retiring writer did not consume.
+  for _ in [:connection.config.writerLimits.maxItems] do
+    let some request ← connection.outbound.tryRecv | break
+    connection.writerBudget.release request.bytes.size
 
-/-- Cooperatively close the connection and join its exact reader and writer. -/
+/-- Close admission, settle acknowledgements, and attempt bounded retirement of
+the retained reader and writer. Native socket sends may outlive cancellation. -/
 def close (connection : Connection) : Async Unit := do
   let owner ← connection.closeClaimed.atomically do
     if ← get then pure false else set true; pure true
@@ -541,8 +544,8 @@ def close (connection : Connection) : Async Unit := do
     discard <| Async.ofTask connection.closed.result?
 
 /-- Elect transport retirement without making the reader join itself. The
-spawned close owner drains the already-queued terminal frames, waits for this
-reader to return, and resolves the shared completion promise. -/
+spawned close owner gives queued terminal frames a bounded flush opportunity,
+retires the retained tasks, and resolves the shared completion promise. -/
 private def requestTransportRetirement (connection : Connection) : IO Unit := do
   discard <| Async.toIO (close connection)
 
