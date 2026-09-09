@@ -10,6 +10,7 @@ public import Http2.CancellationToken
 public import Http2.Connection
 public import Http2.ExtendedConnect
 public import Http2.Tls.Session
+public import Http2.WriterBudget
 public import Tls.Server
 
 public section
@@ -22,6 +23,7 @@ open Std.Async
 
 /-- HTTP/2 listener, connection, flow-control, and keepalive policy. -/
 structure Config where
+  writerLimits : WriterLimits := {}
   address : SocketAddress := .v4 {
     addr := IPv4Addr.ofParts 127 0 0 1
     port := 8080
@@ -112,7 +114,7 @@ private def transportError (error : IO.Error) : Error :=
 
 private structure WriteRequest where
   bytes : ByteArray
-  completion : Option (IO.Promise (Except IO.Error Unit)) := none
+  completion : Option Nat := none
 
 /-- One FIFO owns all application writes for a connection. This layer is also
 used above TLS so frame order and completion semantics do not depend on the
@@ -121,61 +123,102 @@ private structure Wire where
   outbound : Std.CloseableChannel WriteRequest
   task : AsyncTask Unit
   failure : IO.Ref (Option IO.Error)
+  budget : WriterBudget
+  completions : WriterCompletions
+  stopToken : Std.CancellationToken
 
 private partial def failQueuedWrites (outbound : Std.CloseableChannel WriteRequest)
+    (budget : WriterBudget) (completions : WriterCompletions)
     (error : IO.Error) : Async Unit := do
   match <- await (← outbound.recv) with
   | none => pure ()
   | some request =>
+      budget.release request.bytes.size
       if let some completion := request.completion then
-        completion.resolve (.error error)
-      failQueuedWrites outbound error
+        completions.settle completion (.error error)
+      failQueuedWrites outbound budget completions error
 
 private partial def wireLoop (outbound : Std.CloseableChannel WriteRequest)
     (write : ByteArray -> Async Unit) (failure : IO.Ref (Option IO.Error))
+    (budget : WriterBudget) (completions : WriterCompletions)
     (onError : IO.Error -> IO Unit) : Async Unit := do
   match <- await (← outbound.recv) with
   | none => pure ()
   | some request =>
-      try
-        write request.bytes
+      let outcome ← try write request.bytes; pure (Except.ok ())
+        catch error => pure (Except.error error)
+      budget.release request.bytes.size
+      match outcome with
+      | .ok () =>
         if let some completion := request.completion then
-          completion.resolve (.ok ())
-        wireLoop outbound write failure onError
-      catch error =>
+          completions.settle completion (.ok ())
+        wireLoop outbound write failure budget completions onError
+      | .error error =>
+        budget.close
+        completions.fail error
         failure.set (some error)
-        if let some completion := request.completion then
-          completion.resolve (.error error)
         discard <| outbound.close.toBaseIO
-        failQueuedWrites outbound error
+        failQueuedWrites outbound budget completions error
         onError error
 
 private def startWire (write : ByteArray -> Async Unit)
+    (limits : WriterLimits) (stopToken : Std.CancellationToken)
     (onError : IO.Error -> IO Unit) : IO Wire := do
   let outbound <- Std.CloseableChannel.new none
   let failure <- IO.mkRef (none : Option IO.Error)
-  let task <- Async.toIO (wireLoop outbound write failure onError)
-  pure { outbound, task, failure }
+  let budget ← WriterBudget.create limits
+  let completions ← WriterCompletions.create
+  let task <- Async.toIO (wireLoop outbound write failure budget completions onError)
+  pure { outbound, task, failure, budget, completions, stopToken }
+
+private def Wire.poison (wire : Wire) (error : IO.Error) : IO Unit := do
+  wire.budget.close
+  wire.completions.fail error
+  wire.failure.set (some error)
+  discard <| wire.outbound.close.toBaseIO
+  for _ in [:wire.budget.limits.maxItems] do
+    let some request ← wire.outbound.tryRecv | break
+    wire.budget.release request.bytes.size
+  discard <| Http2.CancellationToken.cancel wire.stopToken
+    (reason := Std.CancellationReason.shutdown)
 
 private def Wire.send (wire : Wire) (bytes : ByteArray) : IO Unit := do
   unless bytes.isEmpty do
+    unless ← wire.budget.reserve bytes.size do
+      let error := IO.userError "HTTP/2 writer queue capacity exceeded or writer closed"
+      wire.poison error
+      throw error
     let admitted <- (Std.CloseableChannel.Sync.send wire.outbound { bytes }).toBaseIO
     match admitted with
     | .ok () => pure ()
     | .error _ =>
-        throw ((← wire.failure.get).getD (IO.userError "HTTP/2 writer is closed"))
+        wire.budget.release bytes.size
+        let error := (← wire.failure.get).getD (IO.userError "HTTP/2 writer is closed")
+        wire.poison error
+        throw error
 
 private def Wire.enqueueAcknowledged (wire : Wire) (bytes : ByteArray) :
     IO (Except Error (IO.Promise (Except IO.Error Unit))) := do
+  unless ← wire.budget.reserve bytes.size do
+    let error := IO.userError "HTTP/2 writer queue capacity exceeded or writer closed"
+    wire.poison error
+    return .error (transportError error)
   let completion : IO.Promise (Except IO.Error Unit) <- IO.Promise.new
+  let id ← match ← wire.completions.register completion with
+    | .ok id => pure id
+    | .error error =>
+      wire.budget.release bytes.size
+      return .error (transportError error)
   let admitted <- (Std.CloseableChannel.Sync.send wire.outbound {
     bytes
-    completion := some completion
+    completion := some id
   }).toBaseIO
   match admitted with
   | .ok () => pure (.ok completion)
   | .error _ =>
+      wire.budget.release bytes.size
       let error := (← wire.failure.get).getD (IO.userError "HTTP/2 writer is closed")
+      wire.poison error
       pure (.error (transportError error))
 
 private def awaitWrite (completion : IO.Promise (Except IO.Error Unit)) :
@@ -205,14 +248,39 @@ private def retireFinishedTask (task : AsyncTask alpha) : Async Unit := do
     try discard <| Async.ofAsyncTask task catch _ => pure ()
 
 private def drainWire (wire : Wire) : Async Unit := do
+  wire.budget.close
   discard <| wire.outbound.close.toBaseIO
   unless <- waitTaskWithin wire.task 200 do IO.cancel wire.task
+  wire.completions.fail (IO.userError "HTTP/2 writer stopped")
+  for _ in [:wire.budget.limits.maxItems] do
+    let some request ← wire.outbound.tryRecv | break
+    wire.budget.release request.bytes.size
   retireFinishedTask wire.task
 
 private def shutdownSocket (socket : TCP.Socket.Client) : Async Unit := do
   let task <- Async.toIO socket.shutdown
   unless <- waitTaskWithin task 200 do IO.cancel task
   retireFinishedTask task
+
+namespace TestSupport
+
+structure WriterProbe where
+  enqueue : ByteArray → IO (Except Error (IO.Promise (Except IO.Error Unit)))
+  stop : IO Unit
+  join : Async Unit
+  stats : BaseIO WriterStats
+
+/-- The production server FIFO with a deterministic, gateable transport send. -/
+def startWriter (write : ByteArray → Async Unit) (limits : WriterLimits) : IO WriterProbe := do
+  let stopToken ← Std.CancellationToken.new
+  let wire ← startWire write limits stopToken (fun _ => pure ())
+  return {
+    enqueue := wire.enqueueAcknowledged
+    stop := wire.poison (IO.userError "test writer stopped")
+    join := drainWire wire
+    stats := wire.budget.snapshot }
+
+end TestSupport
 
 private inductive TunnelPhase where
   | deciding
@@ -931,6 +999,8 @@ structure Server where
   private started : IO.Ref Bool
 
 private def validateConfig (config : Config) : IO Unit := do
+  unless config.writerLimits.maxBytes > 0 && config.writerLimits.maxItems > 0 do
+    throw (IO.userError "HTTP/2 writer bounds must be positive")
   if config.readSize == 0 then
     throw (IO.userError "HTTP/2 readSize must be positive")
   if config.initialWindowSize > Connection.maximumWindowSize then
@@ -1323,11 +1393,12 @@ private def makeConnection (server : Server) (applications : Applications)
 
 private def servePlainConnection (server : Server) (applications : Applications)
     (connection : ActiveConnection) (published : IO.Promise Unit) : Async Unit := do
-  let mut keepaliveTask? : Option (AsyncTask Unit) := none
+  let keepaliveTask ← IO.mkRef (none : Option (AsyncTask Unit))
   let failure? <- try
       waitUntilPublished published
       if server.config.noDelay then connection.client.noDelay
-      let wire <- startWire (fun bytes => connection.client.send bytes) fun error => do
+      let wire <- startWire (fun bytes => connection.client.send bytes)
+          server.config.writerLimits connection.stopToken fun error => do
         reportCloseCause connection.closeCause (.transportError (toString error))
         discard <| Http2.CancellationToken.cancel connection.stopToken
           (reason := Std.CancellationReason.shutdown)
@@ -1340,29 +1411,31 @@ private def servePlainConnection (server : Server) (applications : Applications)
       sendServerSettings context server.config applications
       let closing <- connection.state.atomically do pure (← get).closing
       if closing then gracefulGoAway connection
-      keepaliveTask? <- spawnKeepalive context server.config connection.closeCause
+      keepaliveTask.set (← spawnKeepalive context server.config connection.closeCause)
       servePlainLoop context connection applications server.config
       pure none
     catch error =>
       reportCloseCause connection.closeCause (.transportError (toString error))
       pure (some error)
-  finishConnection server connection keepaliveTask?
+  finishConnection server connection (← keepaliveTask.get)
   if let some error := failure? then throw error
 
 private def serveTlsConnection (server : Server) (applications : Applications)
     (tlsConfig : TlsConfig) (connection : ActiveConnection)
     (published : IO.Promise Unit) : Async Unit := do
-  let mut keepaliveTask? : Option (AsyncTask Unit) := none
+  let keepaliveTask ← IO.mkRef (none : Option (AsyncTask Unit))
   let failure? <- try
       waitUntilPublished published
       if server.config.noDelay then connection.client.noDelay
       let config <- freshTlsConfig tlsConfig
       let (session, leftover) <- Http2.Tls.ServerSession.establishWithLeftover
         connection.client config server.config.readSize (stopToken := some connection.stopToken)
+        (writerLimits := server.config.writerLimits)
       unless (← session.alpnSelected) == some "h2" do
         throw (IO.userError "TLS peer did not negotiate the h2 ALPN protocol")
       connection.tlsSession.set (some session)
-      let wire <- startWire (fun bytes => session.sendAcknowledged bytes) fun error => do
+      let wire <- startWire (fun bytes => session.sendAcknowledged bytes)
+          server.config.writerLimits connection.stopToken fun error => do
         reportCloseCause connection.closeCause (.transportError (toString error))
         discard <| Http2.CancellationToken.cancel connection.stopToken
           (reason := Std.CancellationReason.shutdown)
@@ -1381,13 +1454,13 @@ private def serveTlsConnection (server : Server) (applications : Applications)
             throw (IO.userError error.message)
       let closing <- connection.state.atomically do pure (← get).closing
       if closing then gracefulGoAway connection
-      keepaliveTask? <- spawnKeepalive context server.config connection.closeCause
+      keepaliveTask.set (← spawnKeepalive context server.config connection.closeCause)
       serveTlsLoop context connection applications server.config session
       pure none
     catch error =>
       reportCloseCause connection.closeCause (.transportError (toString error))
       pure (some error)
-  finishConnection server connection keepaliveTask?
+  finishConnection server connection (← keepaliveTask.get)
   if let some error := failure? then throw error
 
 private def launchPlainConnection (server : Server) (applications : Applications)

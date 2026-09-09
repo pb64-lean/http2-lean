@@ -57,6 +57,11 @@ alias(
 )
 
 alias(
+    name = "writer_budget",
+    actual = "//lean:writer_budget",
+)
+
+alias(
     name = "trust_anchors",
     actual = "//lean:trust_anchors",
 )

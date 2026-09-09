@@ -4,6 +4,7 @@ public import Std.Async.TCP
 public import Std.Async.Timer
 public import Std.Sync.Mutex
 public import Std.Sync.Channel
+public import Http2.WriterBudget
 public import Http2.CancellationToken
 public import Tls.Client
 public import Tls.Server
@@ -218,6 +219,7 @@ private structure RecordWriter where
   failure : IO.Ref (Option IO.Error)
   failureToken : Std.CancellationToken
   acknowledgements : Std.Mutex RecordAckState
+  budget : Http2.WriterBudget
 
 structure ClientSession where
   socket : TCP.Socket.Client
@@ -266,40 +268,68 @@ private def failRecordWrites (acknowledgements : Std.Mutex RecordAckState)
   for waiter in waiters do
     waiter.promise.resolve (.error error)
 
-private partial def writerLoop (socket : TCP.Socket.Client)
+private def discardRecordQueue (outbound : Std.CloseableChannel ByteArray)
+    (budget : Http2.WriterBudget) : BaseIO Unit := do
+  for _ in [:budget.limits.maxItems] do
+    let some bytes ← outbound.tryRecv | break
+    budget.release bytes.size
+
+private partial def writerLoop (write : ByteArray → Async Unit)
     (outbound : Std.CloseableChannel ByteArray) (failure : IO.Ref (Option IO.Error))
     (failureToken : Std.CancellationToken)
-    (acknowledgements : Std.Mutex RecordAckState) : Async Unit := do
+    (acknowledgements : Std.Mutex RecordAckState) (budget : Http2.WriterBudget) : Async Unit := do
   match ← await (← outbound.recv) with
   | none => pure ()
   | some bytes =>
-      try
-        socket.send bytes
-        completeRecordWrite acknowledgements
-        writerLoop socket outbound failure failureToken acknowledgements
-      catch err =>
+      let outcome ← try write bytes; pure (Except.ok ())
+        catch error => pure (Except.error error)
+      budget.release bytes.size
+      match outcome with
+      | .ok () =>
+          completeRecordWrite acknowledgements
+          writerLoop write outbound failure failureToken acknowledgements budget
+      | .error err =>
+        budget.close
         failure.set (some err)
         failRecordWrites acknowledgements err
         discard <| outbound.close.toBaseIO
+        discardRecordQueue outbound budget
         discard <| Http2.CancellationToken.cancel failureToken
           (reason := Std.CancellationReason.shutdown)
 
-private def startWriter (socket : TCP.Socket.Client)
-    (outbound : Std.CloseableChannel ByteArray) : IO RecordWriter := do
+private def startWriterWith (write : ByteArray → Async Unit)
+    (outbound : Std.CloseableChannel ByteArray)
+    (limits : Http2.WriterLimits) : IO RecordWriter := do
   let failure ← IO.mkRef (none : Option IO.Error)
   let failureToken ← Std.CancellationToken.new
   let acknowledgements ← Std.Mutex.new {}
+  let budget ← Http2.WriterBudget.create limits
   let task ← Async.toIO
-    (writerLoop socket outbound failure failureToken acknowledgements)
+    (writerLoop write outbound failure failureToken acknowledgements budget)
   pure {
     task := task,
     failure := failure,
     failureToken := failureToken,
     acknowledgements := acknowledgements
+    budget
   }
+
+private def startWriter (socket : TCP.Socket.Client)
+    (outbound : Std.CloseableChannel ByteArray) (limits : Http2.WriterLimits) : IO RecordWriter :=
+  startWriterWith socket.send outbound limits
 
 private def enqueueRecord (writer : RecordWriter) (outbound : Std.CloseableChannel ByteArray)
     (bytes : ByteArray) : IO Nat := do
+  unless ← writer.budget.reserve bytes.size do
+    let error := IO.userError "TLS writer queue capacity exceeded or writer closed"
+    writer.budget.close
+    writer.failure.set (some error)
+    failRecordWrites writer.acknowledgements error
+    discard <| outbound.close.toBaseIO
+    discardRecordQueue outbound writer.budget
+    discard <| Http2.CancellationToken.cancel writer.failureToken
+      (reason := Std.CancellationReason.shutdown)
+    throw error
   let sequence? : Except IO.Error Nat ← writer.acknowledgements.atomically do
     let state ← get
     match state.failure with
@@ -310,11 +340,14 @@ private def enqueueRecord (writer : RecordWriter) (outbound : Std.CloseableChann
         pure (.ok sequence)
   let sequence ← match sequence? with
     | .ok sequence => pure sequence
-    | .error error => throw error
+    | .error error =>
+      writer.budget.release bytes.size
+      throw error
   let sent ← (Std.CloseableChannel.Sync.send outbound bytes).toBaseIO
   match sent with
   | .ok () => pure sequence
   | .error _ =>
+    writer.budget.release bytes.size
     let error := (← writer.failure.get).getD
       (IO.userError "TLS record writer is closed")
     failRecordWrites writer.acknowledgements error
@@ -344,6 +377,13 @@ private def awaitRecordWrite (writer : RecordWriter) (sequence : Nat) : Async Un
 private def recordWriterStoppedError : IO.Error :=
   IO.userError "TLS record writer was stopped"
 
+/-- Bound the temporary ciphertext allocation too. The pinned TLS profile uses
+un-padded 16KiB records: five header, one inner type and sixteen AEAD tag bytes.
+The exact sealed size is independently charged by `enqueueRecord`. -/
+private def checkApplicationSize (writer : RecordWriter) (size : Nat) : IO Unit := do
+  if size + ((size + 16383) / 16384) * 22 > writer.budget.limits.maxBytes then
+    throw (IO.userError "TLS application write exceeds writer byte bound")
+
 /-- Stop admission, wake every acknowledged sender, and request cancellation of
 the exact writer task.  This is deliberately synchronous so a transport abort
 does not need to launch an unowned cleanup task.  A native TCP write already in
@@ -351,8 +391,10 @@ flight has no cancellation primitive in the pinned socket API and can outlive
 the Lean task's cancellation request. -/
 private def abortRecordWriter (writer : RecordWriter)
     (outbound : Std.CloseableChannel ByteArray) : IO Unit := do
+  writer.budget.close
   failRecordWrites writer.acknowledgements recordWriterStoppedError
   discard <| outbound.close.toBaseIO
+  discardRecordQueue outbound writer.budget
   discard <| Http2.CancellationToken.cancel writer.failureToken
     (reason := Std.CancellationReason.shutdown)
   IO.cancel writer.task
@@ -371,6 +413,7 @@ private def retireFinishedTask (task : AsyncTask α) : Async Unit := do
 
 private def drainRecordWriter (writer : RecordWriter)
     (outbound : Std.CloseableChannel ByteArray) : Async Unit := do
+  writer.budget.close
   discard <| outbound.close.toBaseIO
   unless ← waitTaskWithin writer.task 200 do
     abortRecordWriter writer outbound
@@ -378,6 +421,7 @@ private def drainRecordWriter (writer : RecordWriter)
 
 private def joinRecordWriter (writer : RecordWriter)
     (outbound : Std.CloseableChannel ByteArray) : Async Unit := do
+  writer.budget.close
   discard <| outbound.close.toBaseIO
   try Async.ofAsyncTask writer.task catch _ => pure ()
 
@@ -385,6 +429,29 @@ private def shutdownSocket (socket : TCP.Socket.Client) : Async Unit := do
   let task ← Async.toIO socket.shutdown
   unless ← waitTaskWithin task 200 do IO.cancel task
   retireFinishedTask task
+
+namespace TestSupport
+
+structure WriterProbe where
+  enqueue : ByteArray → IO (Async Unit)
+  stop : IO Unit
+  join : Async Unit
+  stats : BaseIO Http2.WriterStats
+
+/-- Runs the production TLS record queue and exact sequence acknowledgements
+against a deterministic transport; no substitute reservation-only model. -/
+def startWriter (write : ByteArray → Async Unit) (limits : Http2.WriterLimits) : IO WriterProbe := do
+  let outbound ← Std.CloseableChannel.new
+  let writer ← startWriterWith write outbound limits
+  return {
+    enqueue := fun bytes => do
+      let sequence ← enqueueRecord writer outbound bytes
+      pure (awaitRecordWrite writer sequence)
+    stop := abortRecordWriter writer outbound
+    join := drainRecordWriter writer outbound
+    stats := writer.budget.snapshot }
+
+end TestSupport
 
 namespace ClientSession
 
@@ -395,12 +462,14 @@ handshake flight (TLS 1.3 lets a server seal application data right after its
 Finished).  The caller must feed those bytes to the session's consumer before
 its first read; discarding them loses the head of the application stream. -/
 def establishWithLeftover (socket : TCP.Socket.Client) (config : Client.Config)
-    (readSize : UInt64 := 16384) (stopToken : Option Std.CancellationToken := none) :
+    (readSize : UInt64 := 16384) (stopToken : Option Std.CancellationToken := none)
+    (writerLimits : Http2.WriterLimits := {}) :
     Async (ClientSession × ByteArray) := do
+  writerLimits.validate
   let (state, leftover) ← clientHandshake socket config readSize stopToken
   let outbound ← Std.CloseableChannel.new
   let stateMutex ← Std.Mutex.new state
-  let writer ← startWriter socket outbound
+  let writer ← startWriter socket outbound writerLimits
   pure ({
     socket := socket
     state := stateMutex
@@ -436,10 +505,14 @@ def writerFailureSelector (session : ClientSession) : Std.Async.Selector Unit :=
 def writerFailure? (session : ClientSession) : IO (Option IO.Error) :=
   session.writer.failure.get
 
+def writerStats (session : ClientSession) : BaseIO Http2.WriterStats :=
+  session.writer.budget.snapshot
+
 /-- Seal application bytes and enqueue the record for the writer task. Sealing
 (sequence advance) is atomic under the lock; the socket write is lock-free. -/
 def send (session : ClientSession) (bytes : ByteArray) : IO Unit := do
   if bytes.isEmpty then return
+  checkApplicationSize session.writer bytes.size
   session.state.atomically do
     let state ← get
     let output ← clientErr (Client.sealApplication state bytes)
@@ -451,6 +524,7 @@ completed its socket write. Writer failure is reported by throwing its IO
 error. This is the completion-aware counterpart of `send`. -/
 def sendAcknowledged (session : ClientSession) (bytes : ByteArray) : Async Unit := do
   if bytes.isEmpty then return
+  checkApplicationSize session.writer bytes.size
   let sequence ← session.state.atomically do
     let state ← get
     let output ← clientErr (Client.sealApplication state bytes)
@@ -522,12 +596,14 @@ routinely arrive in the same transport chunk).  The caller must feed those bytes
 to the session's consumer before its first read; discarding them loses the head
 of the application stream. -/
 def establishWithLeftover (socket : TCP.Socket.Client) (config : Server.Config)
-    (readSize : UInt64 := 16384) (stopToken : Option Std.CancellationToken := none) :
+    (readSize : UInt64 := 16384) (stopToken : Option Std.CancellationToken := none)
+    (writerLimits : Http2.WriterLimits := {}) :
     Async (ServerSession × ByteArray) := do
+  writerLimits.validate
   let (state, leftover) ← serverHandshake socket config readSize stopToken
   let outbound ← Std.CloseableChannel.new
   let stateMutex ← Std.Mutex.new state
-  let writer ← startWriter socket outbound
+  let writer ← startWriter socket outbound writerLimits
   pure ({ socket := socket, state := stateMutex, outbound := outbound, writer := writer },
     leftover)
 
@@ -557,8 +633,12 @@ def writerFailureSelector (session : ServerSession) : Std.Async.Selector Unit :=
 def writerFailure? (session : ServerSession) : IO (Option IO.Error) :=
   session.writer.failure.get
 
+def writerStats (session : ServerSession) : BaseIO Http2.WriterStats :=
+  session.writer.budget.snapshot
+
 def send (session : ServerSession) (bytes : ByteArray) : IO Unit := do
   if bytes.isEmpty then return
+  checkApplicationSize session.writer bytes.size
   session.state.atomically do
     let state ← get
     let output ← serverErr (Server.sealApplication state bytes)
@@ -568,6 +648,7 @@ def send (session : ServerSession) (bytes : ByteArray) : IO Unit := do
 /-- Seal application bytes and wait for the exact TLS record socket write. -/
 def sendAcknowledged (session : ServerSession) (bytes : ByteArray) : Async Unit := do
   if bytes.isEmpty then return
+  checkApplicationSize session.writer bytes.size
   let sequence ← session.state.atomically do
     let state ← get
     let output ← serverErr (Server.sealApplication state bytes)

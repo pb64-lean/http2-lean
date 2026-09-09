@@ -47,6 +47,7 @@ lean_library(
         ":cancellation_token",
         ":http2_core",
         ":tls_session",
+        ":writer_budget",
         "@tls13_lean//TLS13:tls13",
     ],
 )
@@ -59,6 +60,7 @@ lean_library(
         ":cancellation_token",
         ":http2_core",
         ":tls_session",
+        ":writer_budget",
         "@tls13_lean//Tls:tls",
     ],
 )
@@ -101,11 +103,18 @@ lean_library(
 )
 
 lean_library(
+    name = "writer_budget",
+    srcs = ["Http2/WriterBudget.lean"],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
     name = "tls_session",
     srcs = ["Http2/Tls/Session.lean"],
     strip_module_prefix = "lean",
     deps = [
         ":cancellation_token",
+        ":writer_budget",
         "@tls13_lean//Tls:tls",
     ],
 )

@@ -45,6 +45,19 @@ private def testExplicitInsecureMode : IO Unit := do
     "cancelled"
 
 def main : IO Unit := do
+  let unconnected ← TCP.Socket.Client.mk
+  expectFailureContains
+    (Http2.Tls.ClientSession.establishWithLeftover unconnected default
+      (writerLimits := { maxBytes := 0 })) "writer bounds must be positive"
+  expectFailureContains
+    (Http2.Tls.ServerSession.establishWithLeftover unconnected default
+      (writerLimits := { maxItems := 0 })) "writer bounds must be positive"
+  expectFailureContains (Http2.Client.connectAsync {
+    writerLimits := { maxBytes := 0 }
+  }) "writer bounds must be positive"
+  expectFailureContains (Http2.Client.bootstrapTlsAsync {
+    writerLimits := { maxItems := 0 }
+  }) "writer bounds must be positive"
   testSecureDefaultsFailClosed
   testExplicitInsecureMode
   IO.println "HTTP/2 client TLS configuration tests passed"

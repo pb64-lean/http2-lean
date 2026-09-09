@@ -3,6 +3,20 @@ load("@rules_lean//lean:defs.bzl", "lean_test")
 package(default_visibility = ["//visibility:private"])
 
 lean_test(
+    name = "writer_lifecycle_test",
+    size = "small",
+    srcs = ["WriterLifecycleTest.lean"],
+    deps = ["//lean:http2"],
+)
+
+lean_test(
+    name = "writer_budget_test",
+    size = "small",
+    srcs = ["WriterBudgetTest.lean"],
+    deps = ["//:writer_budget"],
+)
+
+lean_test(
     name = "client_extended_connect_test",
     size = "small",
     srcs = ["ClientExtendedConnectTest.lean"],

@@ -9,6 +9,7 @@ public import Http2.CancellationToken
 public import Http2.Connection
 public import Http2.ExtendedConnect
 public import Http2.Tls.Session
+public import Http2.WriterBudget
 
 public section
 
@@ -26,6 +27,7 @@ structure Config where
   authority : String := "localhost"
   scheme : String := "http"
   readSize : UInt64 := 16384
+  writerLimits : WriterLimits := {}
   initialWindowSize : Nat := Http2.Connection.initialWindowSize
   maxHeaderListSize : Option Nat := some 65536
   /-- Local bound for a compressed HPACK block before decoding. -/
@@ -87,7 +89,7 @@ private structure BackgroundTasks where
 
 private structure OutboundWrite where
   bytes : ByteArray
-  completion : Option (IO.Promise (Except IO.Error Unit)) := none
+  completion : Option Nat := none
 
 /-- A multiplexed HTTP/2 transport with retained reader and writer owners. -/
 structure Connection where
@@ -95,6 +97,8 @@ structure Connection where
   config : Config
   private state : Std.Mutex State
   private outbound : Std.CloseableChannel OutboundWrite
+  private writerBudget : WriterBudget
+  private completions : WriterCompletions
   private wakeup : Std.Notify
   private stopToken : Std.CancellationToken
   private writerFailure : IO.Ref (Option IO.Error)
@@ -105,6 +109,8 @@ structure Connection where
   private closed : IO.Promise Unit
 
 private def validateConfig (config : Config) : IO Unit := do
+  unless config.writerLimits.maxBytes > 0 && config.writerLimits.maxItems > 0 do
+    throw (IO.userError "HTTP/2 writer bounds must be positive")
   if config.readSize == 0 then
     throw (IO.userError "HTTP/2 client readSize must be positive")
   if config.initialWindowSize > Http2.Connection.maximumWindowSize then
@@ -114,6 +120,10 @@ private def validateConfig (config : Config) : IO Unit := do
 
 private def transportError (error : IO.Error) : Error :=
   Error.connection .internalError (toString error)
+
+/-- Queue and in-flight reservations, including peak usage and rejected writes. -/
+def Connection.writerStats (connection : Connection) : BaseIO WriterStats :=
+  connection.writerBudget.snapshot
 
 private def localCancellation (message : String) : Error :=
   Error.localInput message .cancel
@@ -157,9 +167,26 @@ private def failConnection (connection : Connection) (error : Error) : IO Unit :
   connection.state.atomically do modify fun state => failState state error
   wake connection
 
+private def poisonWriter (connection : Connection) (error : IO.Error) : BaseIO Unit := do
+  connection.writerBudget.close
+  connection.completions.fail error
+  connection.writerFailure.set (some error)
+  discard <| connection.outbound.close.toBaseIO
+  for _ in [:connection.config.writerLimits.maxItems] do
+    let some request ← connection.outbound.tryRecv | break
+    connection.writerBudget.release request.bytes.size
+  discard <| Http2.CancellationToken.cancel connection.writerFailureToken (reason := .shutdown)
+
 private def enqueueBytes (connection : Connection) (bytes : ByteArray) : BaseIO Unit := do
   unless bytes.isEmpty do
-    discard <| connection.outbound.send ({ bytes := bytes } : OutboundWrite)
+    if ← connection.writerBudget.reserve bytes.size then
+      match ← (Std.CloseableChannel.Sync.send connection.outbound { bytes }).toBaseIO with
+      | .ok () => pure ()
+      | .error _ =>
+        connection.writerBudget.release bytes.size
+        poisonWriter connection (IO.userError "HTTP/2 writer is closed")
+    else
+      poisonWriter connection (IO.userError "HTTP/2 writer queue capacity exceeded")
 
 private def enqueueFrame (connection : Connection) (frame : Frame) : BaseIO Unit := do
   match Frame.encode frame with
@@ -182,16 +209,26 @@ private def enqueueBytesAcknowledged (connection : Connection) (bytes : ByteArra
     completion.resolve (.ok ())
     pure (.ok { completion })
   else
+    unless ← connection.writerBudget.reserve bytes.size do
+      poisonWriter connection (IO.userError "HTTP/2 writer queue capacity exceeded")
+      return .error (Error.connection .enhanceYourCalm "HTTP/2 writer queue capacity exceeded")
+    let id ← match ← connection.completions.register completion with
+      | .ok id => pure id
+      | .error error =>
+        connection.writerBudget.release bytes.size
+        return .error (transportError error)
     let request : OutboundWrite := {
       bytes
-      completion := some completion
+      completion := some id
     }
     let admitted ← (Std.CloseableChannel.Sync.send connection.outbound request).toBaseIO
     match admitted with
     | .ok () => pure (.ok { completion })
     | .error _ =>
+        connection.writerBudget.release bytes.size
         let error := (← connection.writerFailure.get).getD
           (IO.userError "HTTP/2 connection writer is closed")
+        poisonWriter connection error
         pure (.error (transportError error))
 
 private def enqueueFramesAcknowledged (connection : Connection) (frames : Array Frame) :
@@ -206,6 +243,19 @@ private def awaitOutboundTicket (ticket : OutboundTicket) : Async (Except Error 
   | some (.error error) => pure (.error (transportError error))
   | none => pure (.error (Error.connection .internalError
       "HTTP/2 writer dropped a send acknowledgement"))
+
+namespace TestSupport
+
+/-- Adversarial tests use the production admission/completion path and real
+socket writer. Raw bytes deliberately bypass HTTP/2 frame validity. -/
+def enqueueAcknowledged (connection : Connection) (bytes : ByteArray) :
+    IO (Except Error (IO.Promise (Except IO.Error Unit))) := do
+  return (← enqueueBytesAcknowledged connection bytes).map (·.completion)
+
+def pendingAcknowledgements (connection : Connection) : BaseIO Nat :=
+  connection.completions.pendingCount
+
+end TestSupport
 
 private def awaitWaiter (waiter : AsyncTask Unit) : Async Unit := do
   try Async.ofAsyncTask waiter catch _ => pure ()
@@ -417,27 +467,29 @@ private partial def failQueuedWrites (connection : Connection) (error : IO.Error
   match ← await (← connection.outbound.recv) with
   | none => pure ()
   | some request =>
-      if let some completion := request.completion then completion.resolve (.error error)
+      connection.writerBudget.release request.bytes.size
+      if let some completion := request.completion then connection.completions.settle completion (.error error)
       failQueuedWrites connection error
 
 private partial def writerLoop (connection : Connection) : Async Unit := do
   match ← await (← connection.outbound.recv) with
   | none => pure ()
   | some request =>
-      try
+      let outcome ← try
         match connection.tls with
         | some session => session.sendAcknowledged request.bytes
         | none => connection.socket.send request.bytes
-        if let some completion := request.completion then completion.resolve (.ok ())
+        pure (Except.ok ())
+      catch error => pure (Except.error error)
+      connection.writerBudget.release request.bytes.size
+      match outcome with
+      | .ok () =>
+        if let some completion := request.completion then connection.completions.settle completion (.ok ())
         writerLoop connection
-      catch error =>
-        if let some completion := request.completion then completion.resolve (.error error)
-        if (← connection.writerFailure.get).isNone then
-          connection.writerFailure.set (some error)
-        discard <| connection.outbound.close.toBaseIO
+      | .error error =>
+        if let some completion := request.completion then connection.completions.settle completion (.error error)
+        poisonWriter connection error
         failQueuedWrites connection error
-        discard <| Http2.CancellationToken.cancel connection.writerFailureToken
-          (reason := Std.CancellationReason.shutdown)
 
 private def waitTaskWithin (task : AsyncTask α) (timeoutMs : Nat) : Async Bool := do
   let mut finished ← IO.hasFinished task
@@ -462,10 +514,15 @@ private def joinBackgroundTasks (connection : Connection) : Async Unit := do
   if let some reader := tasks.reader then retireTaskWithin reader
 
 private def performShutdown (connection : Connection) : Async Unit := do
+  connection.writerBudget.close
+  connection.completions.fail (IO.userError "HTTP/2 connection closed")
   failConnection connection (Error.connection .cancel "HTTP/2 connection closed locally")
   discard <| Http2.CancellationToken.cancel connection.stopToken
     (reason := Std.CancellationReason.shutdown)
   discard <| connection.outbound.close.toBaseIO
+  for _ in [:connection.config.writerLimits.maxItems] do
+    let some request ← connection.outbound.tryRecv | break
+    connection.writerBudget.release request.bytes.size
   match connection.tls with
   | some session =>
       joinBackgroundTasks connection
@@ -569,6 +626,8 @@ private def initializeConnection (socket : TCP.Socket.Client) (config : Config)
       protocol := Http2.Connection.initial .client (localSettings config)
     }
     outbound := ← Std.CloseableChannel.new
+    writerBudget := ← WriterBudget.create config.writerLimits
+    completions := ← WriterCompletions.create
     wakeup := ← Std.Notify.new
     stopToken := ← Std.CancellationToken.new
     writerFailure := ← IO.mkRef (none : Option IO.Error)
@@ -582,6 +641,7 @@ private def initializeConnection (socket : TCP.Socket.Client) (config : Config)
     -- Preface admission precedes both tasks, so an early peer SETTINGS
     -- acknowledgement cannot overtake the mandatory connection preface.
     enqueueBytes connection wire
+    if let some error ← connection.writerFailure.get then throw error
     startBackgroundTasks connection initialInbound
     pure connection
   catch error =>
@@ -693,7 +753,7 @@ def bootstrapTlsAsync (config : Config := {}) (tlsConfig : TlsConfig := {})
       peerAuth
     }
     let (session, initialInbound) ← Http2.Tls.ClientSession.establishWithLeftover
-      socket clientConfig config.readSize cancellation?
+      socket clientConfig config.readSize cancellation? config.writerLimits
     sessionRef.set (some session)
     if ← openingCancelled cancellation? then
       session.close

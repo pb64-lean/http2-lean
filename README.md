@@ -108,6 +108,39 @@ available when a consumer needs a smaller dependency closure.
 
 ## Security
 
+### Bounded writers and native retirement
+
+`Client.Config.writerLimits`, `Server.Config.writerLimits`, and the direct TLS
+session constructors accept positive byte/item limits (defaults: 8MiB/1024).
+Reservations include the send currently in flight, not only buffered FIFO
+entries. Producers never wait for capacity under a protocol/TLS mutex. Capacity
+exhaustion after protocol state has advanced poisons the connection; it never
+silently drops a frame or attempts an unsafe retry. TLS rejects an oversized
+application write before sealing and charges exact ciphertext bytes, including
+record overhead. Large application bodies should use acknowledged small chunks.
+
+Failure/abort discards queued buffers and settles every acknowledged caller,
+including the in-flight ticket. Acknowledged success means the exact socket
+write completed, not merely that its bytes entered the queue. Graceful shutdown
+fences admission before draining. `writerStats` reports current/peak charges and
+rejections. After forced retirement, a charge can remain for an in-flight native
+send whose completion cannot be confirmed; it is not reported as reclaimed.
+
+The pinned `Std.Async.TCP`/libuv API has no full cancel-send operation. The
+200ms retirement windows bound Lean cleanup waits and cancel retained Lean
+tasks, but cannot promise that an already-issued native send has stopped or its
+buffer has been released. Socket shutdown is also bounded best effort. No
+hard real-time cancellation or complete native-ownership proof is claimed.
+Tests cover actual non-reading TCP peers, in-flight charging, byte/item
+overflow, close, injected writer failures, and exact ACK settlement.
+
+While these sibling changes are unpublished, validate this source revision with
+`bazel test //... --override_module=tls13-lean=../tls13-lean --jobs=4`.
+No unpublished archive pin is substituted into the standalone module graph.
+For the equivalent editor/source check, use
+`lake --packages=lake-workspace.json build`; this explicit portable override
+does not change the checked-in release manifest.
+
 Remote peers and all received bytes are untrusted. Parsers and state machines
 must reject invalid input with typed failures, enforce configured bounds, and
 avoid silently weakening protocol requirements. The precise trusted boundary
