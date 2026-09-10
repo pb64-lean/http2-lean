@@ -12,6 +12,25 @@ private def failed (ack : IO.Promise (Except IO.Error Unit)) : IO Unit := do
   | some (.error _) => pure ()
   | _ => throw (IO.userError "failed write acknowledged as success")
 
+private partial def drainPeer (peer : TCP.Socket.Client) : Async Unit := do
+  match ← peer.recv? 65536 with
+  | none => pure ()
+  | some _ => drainPeer peer
+
+private def finishFixture (connection : Http2.Client.Connection)
+    (peer : TCP.Socket.Client) : IO Unit := do
+  -- Bounded close may leave the intentionally stalled native send pending.
+  -- Reading through FIN releases it before the test process exits.
+  let draining ← Async.toIO (drainPeer peer)
+  for _ in [:5000] do
+    if (← IO.hasFinished draining) && (← Http2.Client.backgroundTasksFinished connection) then break
+    IO.sleep 1
+  unless ← IO.hasFinished draining do
+    IO.cancel draining
+    throw (IO.userError "HTTP/2 fixture peer did not reach EOF")
+  (Async.ofAsyncTask draining).block
+  check (← Http2.Client.backgroundTasksFinished connection) "HTTP/2 fixture retained background tasks"
+
 private def serverWriter (mode : Nat) : IO Unit := do
   let entered ← IO.Promise.new
   let release ← IO.Promise.new
@@ -94,6 +113,7 @@ private def actualClient (overflow : Bool) : IO Unit := do
   check ((← Http2.Client.TestSupport.pendingAcknowledgements connection) == 0) "real writer completion registry retained tickets"
   check ((← connection.writerStats).peakItems == 2 && (← connection.writerStats).peakBytes ≤ 32 * 1024 * 1024) "real writer exceeded limits"
   (Http2.Client.close connection).block
+  finishFixture connection peer
   try peer.shutdown.block catch _ => pure ()
 
 def main : IO Unit := do
