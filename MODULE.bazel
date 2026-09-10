@@ -22,10 +22,10 @@ bazel_dep(name = "rules_cc", version = "0.2.17")
 bazel_dep(name = "tls13-lean", version = "0.1.0", repo_name = "tls13_lean")
 archive_override(
     module_name = "tls13-lean",
-    integrity = "sha256-wInyKUe/AxXRSO2YaKwpqgbBU/ek9UG+eYPAeGvpe6c=",
-    strip_prefix = "tls13-lean-4fa14fe068d9ea17c85294a6a27c224b2de5cddb",
+    integrity = "sha256-vgargdfA7hhiIIaXP14okda2Zo4nFRLus1nPVTfRvsc=",
+    strip_prefix = "tls13-lean-0c61f21f3f0e46aa8789cd10f4e03871d1c002db",
     urls = [
-        "https://github.com/pb64-lean/tls13-lean/archive/4fa14fe068d9ea17c85294a6a27c224b2de5cddb.tar.gz",
+        "https://github.com/pb64-lean/tls13-lean/archive/0c61f21f3f0e46aa8789cd10f4e03871d1c002db.tar.gz",
     ],
 )
 

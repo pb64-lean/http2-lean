@@ -134,12 +134,10 @@ hard real-time cancellation or complete native-ownership proof is claimed.
 Tests cover actual non-reading TCP peers, in-flight charging, byte/item
 overflow, close, injected writer failures, and exact ACK settlement.
 
-While these sibling changes are unpublished, validate this source revision with
-`bazel test //... --override_module=tls13-lean=../tls13-lean --jobs=4`.
-No unpublished archive pin is substituted into the standalone module graph.
-For the equivalent editor/source check, use
-`lake --packages=lake-workspace.json build`; this explicit portable override
-does not change the checked-in release manifest.
+Validate the pinned dependency graph with
+`bazel test //... --lockfile_mode=error --jobs=4`.
+For an editor/source check, use `lake build`. To work against local sibling
+sources, use `lake --packages=lake-workspace.json build`.
 
 Remote peers and all received bytes are untrusted. Parsers and state machines
 must reject invalid input with typed failures, enforce configured bounds, and
