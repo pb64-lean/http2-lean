@@ -19,10 +19,10 @@ local_path_override(
 bazel_dep(name = "rules_lean", version = "0.1.0")
 archive_override(
     module_name = "rules_lean",
-    integrity = "sha256-tPQDP5DWBNcwtCbZVLPkNqeFjKjWzJulx05ScxooN6M=",
-    strip_prefix = "rules_lean-ac0ad9a76428a9aa05f885a53bab6eb302682649",
+    integrity = "sha256-+mvsMahwFY5/WcxE89Gqskio6HCFi1XSWEZonNSISpo=",
+    strip_prefix = "rules_lean-9803f8057d142ca3d652a8ba30f91cc260d05acc",
     urls = [
-        "https://github.com/pb64-lean/rules_lean/archive/ac0ad9a76428a9aa05f885a53bab6eb302682649.tar.gz",
+        "https://github.com/pb64-lean/rules_lean/archive/9803f8057d142ca3d652a8ba30f91cc260d05acc.tar.gz",
     ],
 )
 
@@ -31,27 +31,23 @@ bazel_dep(name = "rules_cc", version = "0.2.17")
 bazel_dep(name = "tls13-lean", version = "0.1.0", repo_name = "tls13_lean")
 archive_override(
     module_name = "tls13-lean",
-    integrity = "sha256-vgargdfA7hhiIIaXP14okda2Zo4nFRLus1nPVTfRvsc=",
-    strip_prefix = "tls13-lean-0c61f21f3f0e46aa8789cd10f4e03871d1c002db",
+    integrity = "sha256-nDcnQ6pBtxPVM3OBnR0D76YA1uIoQozdz+IuwItGXzk=",
+    strip_prefix = "tls13-lean-0afdbe38f53e5ad3c8906aaf59eb9ff47e1337c0",
     urls = [
-        "https://github.com/pb64-lean/tls13-lean/archive/0c61f21f3f0e46aa8789cd10f4e03871d1c002db.tar.gz",
+        "https://github.com/pb64-lean/tls13-lean/archive/0afdbe38f53e5ad3c8906aaf59eb9ff47e1337c0.tar.gz",
     ],
 )
 
-lean = use_extension(
-    "@rules_lean//lean:extensions.bzl",
-    "lean",
-    dev_dependency = True,
-)
+lean = use_extension("@rules_lean//lean:extensions.bzl", "lean", dev_dependency = True)
 lean.nix_toolchain(
     name = "lean4",
     attr = "lean4_upstream_std",
-    nix_file = "@rules_lean//:nixpkgs.nix",
-    nix_file_deps = ["@rules_lean//:nixpkgs.json"],
+    nix_file = "@rules_lean//nix:toolchain.nix",
+    nix_file_deps = [
+        "@rules_lean//nix:default.nix",
+        "@rules_lean//nix:lean-overlay.nix",
+        "@rules_lean//nix:sources.json",
+    ],
 )
 use_repo(lean, "lean4_toolchain")
-
-register_toolchains(
-    "@lean4_toolchain//:all",
-    dev_dependency = True,
-)
+register_toolchains("@lean4_toolchain//:all", dev_dependency = True)

@@ -899,9 +899,9 @@ private theorem decodeIntegerRest_encodeIntegerRest (value : Nat) (out : ByteArr
       simp only [UInt8.toNat_ofNat', Nat.reducePow]
       omega
     rw [decodeIntegerRest.eq_def]
-    rw [if_neg (by omega)]
+    rw [ite_eq_right (by omega)]
     rw [hbyte]
-    rw [if_neg (by omega)]
+    rw [ite_eq_right (by omega)]
     have hmod : (b.toNat % 128) = value % 128 := by omega
     rw [hmod]
     have hoff : out.size + 1 = (out.push b).size := hpush.symm
@@ -932,9 +932,9 @@ private theorem decodeIntegerRest_encodeIntegerRest (value : Nat) (out : ByteArr
       simp only [UInt8.toNat_ofNat', Nat.reducePow]
       omega
     rw [decodeIntegerRest.eq_def]
-    rw [if_neg (by omega)]
+    rw [ite_eq_right (by omega)]
     rw [hbyte]
-    rw [if_pos (by omega)]
+    rw [ite_eq_left (by omega)]
     have hmod : (b.toNat % 128) = value := by omega
     rw [hmod, hpush.symm]
 
@@ -977,11 +977,11 @@ theorem decodeInteger_encodeInteger {prefixBits prefixMask value : Nat}
         rw [Nat.add_mod, hmask, Nat.zero_add, Nat.mod_mod]
         exact Nat.mod_eq_of_lt (by omega)
       unfold decodeInteger
-      rw [if_neg hguard]
-      rw [if_neg (by omega)]
+      rw [ite_eq_right hguard]
+      rw [ite_eq_right (by omega)]
       rw [hbyte]
       rw [hbn, hmod]
-      rw [if_pos (by omega)]
+      rw [ite_eq_left (by omega)]
       rw [hb]
     next hbig =>
       cases henc
@@ -1014,11 +1014,11 @@ theorem decodeInteger_encodeInteger {prefixBits prefixMask value : Nat}
         rw [Nat.add_mod, hmask, Nat.zero_add, Nat.mod_mod]
         exact Nat.mod_eq_of_lt (by omega)
       unfold decodeInteger
-      rw [if_neg hguard]
-      rw [if_neg (by omega)]
+      rw [ite_eq_right hguard]
+      rw [ite_eq_right (by omega)]
       rw [hbyte]
       rw [hbn, hmod]
-      rw [if_neg (by omega)]
+      rw [ite_eq_right (by omega)]
       have hoff : (0 : Nat) + 1 = (ByteArray.empty.push
           (UInt8.ofNat (prefixMask + prefixMax prefixBits))).size := by rw [hb]
       rw [hoff]
@@ -1408,7 +1408,7 @@ private theorem decodeHuffmanBits_eq (bytes : ByteArray) (offset bit : Nat) :
   fun_induction bitsFrom bytes offset bit
   next offset bit hge =>
     intro code bits out
-    rw [decodeHuffmanBits, if_pos (by omega), decodeBits]
+    rw [decodeHuffmanBits, ite_eq_left (by omega), decodeBits]
     split <;> rfl
   next offset bit hge hzero hsucc =>
     intro code bits out
@@ -1419,11 +1419,11 @@ private theorem decodeHuffmanBits_eq (bytes : ByteArray) (offset bit : Nat) :
             else bitsFrom bytes offset (bit - 1)) c b o := by
       intro c b o
       by_cases hb : bit = 0
-      · rw [if_pos hb, if_pos hb]
+      · rw [ite_eq_left hb, ite_eq_left hb]
         exact hzero hb c b o
-      · rw [if_neg hb, if_neg hb]
+      · rw [ite_eq_right hb, ite_eq_right hb]
         exact hsucc hb c b o
-    rw [decodeHuffmanBits, if_neg (by omega), decodeBits]
+    rw [decodeHuffmanBits, ite_eq_right (by omega), decodeBits]
     simp only [bind, Except.bind]
     split
     next symbol hfind =>
@@ -1515,7 +1515,7 @@ private theorem decodeBits_natBits (s : Nat) (hs : s < huffmanCodes.size)
             (k := huffmanCodeLengths[s]! - j) (by omega)
           rwa [show huffmanCodeLengths[s]! - (huffmanCodeLengths[s]! - j) = j from by omega] at h
         simp only [hprefix]
-        rw [if_neg (show ¬ (huffmanCodeLengths[s]! - j > 30) from by omega)]
+        rw [ite_eq_right (show ¬ (huffmanCodeLengths[s]! - j > 30) from by omega)]
         exact ih (by omega) (by omega)
 
 /-- One symbol's Huffman code decodes to exactly that symbol, leaving the
@@ -1578,7 +1578,7 @@ private theorem decodeBits_ones (out : ByteArray) : ∀ n k, n + k ≤ 7 ->
   induction n with
   | zero =>
       intro k hk
-      rw [List.replicate_zero, decodeBits, if_pos]
+      rw [List.replicate_zero, decodeBits, ite_eq_left]
       show validHuffmanPadding (2 ^ k - 1) k = true
       rw [validHuffmanPadding]
       simp only [prefixMax, Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq]
@@ -1591,7 +1591,7 @@ private theorem decodeBits_ones (out : ByteArray) : ∀ n k, n + k ≤ 7 ->
         rw [Nat.pow_succ]
         omega]
       rw [findHuffmanSymbol?_ones (by omega)]
-      rw [if_neg (show ¬ (k + 1 > 30) from by omega)]
+      rw [ite_eq_right (show ¬ (k + 1 > 30) from by omega)]
       exact ih (k + 1) (by omega)
 
 private theorem foldl_push_eq (l : List UInt8) : ∀ out : ByteArray,
@@ -1712,10 +1712,10 @@ private theorem bitsFrom_byte (bytes : ByteArray) (offset : Nat) (h : offset < b
   intro bit
   induction bit with
   | zero =>
-      rw [bitsFrom, if_neg (by omega), if_pos rfl]
+      rw [bitsFrom, ite_eq_right (by omega), ite_eq_left rfl]
       rfl
   | succ bit ih =>
-      rw [bitsFrom, if_neg (by omega), if_neg (by omega)]
+      rw [bitsFrom, ite_eq_right (by omega), ite_eq_right (by omega)]
       show bitAt bytes[offset]! (bit + 1) :: bitsFrom bytes offset (bit + 1 - 1) = _
       rw [show bit + 1 - 1 = bit from by omega, ih]
       rfl
@@ -1728,7 +1728,7 @@ private theorem bitsFrom_eq_drop (bytes : ByteArray) : ∀ n offset, bytes.size 
   | zero =>
       intro offset hn
       have hsz : bytes.data.size = bytes.size := rfl
-      rw [bitsFrom, if_pos (by omega)]
+      rw [bitsFrom, ite_eq_left (by omega)]
       rw [List.drop_eq_nil_of_le (by rw [Array.length_toList]; omega)]
       rfl
   | succ n ih =>
@@ -1880,7 +1880,7 @@ private theorem bitsOf_encodeHuffman (bytes : ByteArray) :
             Nat.le_mul_of_pos_left _ (Nat.two_pow_pos bits)
           omega
         refine ⟨8 - bits, hpad.2, ?_⟩
-        rw [hunfold, if_neg (by simpa using hzero), bitsOf_push, hprefix]
+        rw [hunfold, ite_eq_right (by simpa using hzero), bitsOf_push, hprefix]
         rw [show (UInt8.ofNat (acc * 2 ^ (8 - bits) + (2 ^ (8 - bits) - 1))).toNat
             = (acc * 2 ^ (8 - bits) + (2 ^ (8 - bits) - 1)) % 2 ^ 8 from by
           simp only [UInt8.toNat_ofNat']]
@@ -1973,9 +1973,9 @@ private theorem decodeString_prefixed {value : String} {payload prefixBytes : By
     rw [ByteArray.empty_append]
     exact ByteArray.extract_append_eq_left (by omega)
   unfold decodeString decodeStringReference
-  rw [if_neg (by omega), hdec]
+  rw [ite_eq_right (by omega), hdec]
   simp only
-  rw [if_neg (by omega), hextract, hbranch]
+  rw [ite_eq_right (by omega), hextract, hbranch]
   simp only [Header.decodeWireString, fromUTF8?_toUTF8]
   rw [ByteArray.size_append]
 
@@ -1996,14 +1996,14 @@ theorem decodeString_encodeString {value : String} {encoded : ByteArray}
       unfold huffmanCandidate
       split
       next => rfl
-      next hbig => exact absurd hshorter (by unfold huffmanCandidate; rw [if_neg hbig]; omega)
+      next hbig => exact absurd hshorter (by unfold huffmanCandidate; rw [ite_eq_right hbig]; omega)
     split at henc
     next => cases henc
     next prefixBytes hint =>
       cases henc
       have hpre : 0 < prefixBytes.size := encodeInteger_ok_size hint
       refine decodeString_prefixed (by rfl) (by omega) hint rest ?_
-      rw [if_pos (by
+      rw [ite_eq_left (by
         rw [show prefixBytes ++ huffmanCandidate value.toUTF8 ++ rest
             = prefixBytes ++ (huffmanCandidate value.toUTF8 ++ rest) from ByteArray.append_assoc,
           get!_append_left hpre]
@@ -2019,7 +2019,7 @@ theorem decodeString_encodeString {value : String} {encoded : ByteArray}
       cases henc
       have hpre : 0 < prefixBytes.size := encodeInteger_ok_size hint
       refine decodeString_prefixed (by rfl) (by omega) hint rest ?_
-      rw [if_neg (by
+      rw [ite_eq_right (by
         rw [show prefixBytes ++ value.toUTF8 ++ rest
             = prefixBytes ++ (value.toUTF8 ++ rest) from ByteArray.append_assoc,
           get!_append_left hpre]

@@ -481,7 +481,7 @@ def establishWithLeftover (socket : TCP.Socket.Client) (config : Client.Config)
 plaintext coalesced with the peer's Finished flight, so its contract is valid
 only when the peer cannot send such data. Callers that accept 0.5-RTT data must
 use `establishWithLeftover`. -/
-@[deprecated establishWithLeftover (since := "2026-08-05")]
+@[deprecated establishWithLeftover +typeChanged (since := "2026-08-05")]
 def establish (socket : TCP.Socket.Client) (config : Client.Config)
     (readSize : UInt64 := 16384) (stopToken : Option Std.CancellationToken := none) :
     Async ClientSession := do
@@ -610,7 +610,7 @@ def establishWithLeftover (socket : TCP.Socket.Client) (config : Server.Config)
 /-- Deprecated session-only entry point. This wrapper discards application
 plaintext coalesced with the client's Finished flight. Servers whose clients
 may coalesce an application record must use `establishWithLeftover`. -/
-@[deprecated establishWithLeftover (since := "2026-08-05")]
+@[deprecated establishWithLeftover +typeChanged (since := "2026-08-05")]
 def establish (socket : TCP.Socket.Client) (config : Server.Config)
     (readSize : UInt64 := 16384) (stopToken : Option Std.CancellationToken := none) :
     Async ServerSession := do

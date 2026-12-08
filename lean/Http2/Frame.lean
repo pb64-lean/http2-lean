@@ -385,7 +385,7 @@ private theorem decodeHeader_extract_suffix (source : ByteArray) (offset : Nat)
     decodeHeader (source.extract offset source.size) =
       .ok (decodeHeaderAt source offset) := by
   unfold decodeHeader
-  rw [if_neg]
+  rw [ite_eq_right]
   · unfold decodeHeaderAt
     rw [readUInt24BE_extract_suffix source offset (by
         simp only [frameHeaderSize] at h
@@ -426,7 +426,7 @@ private theorem parseBufferedCursor_eq_reference (source : ByteArray) (offset : 
   next hshort =>
     rw [finishDecodeCursor_eq, parseBuffered.eq_def]
     unfold parseFrame?
-    rw [if_pos]
+    rw [ite_eq_left]
     simp only [ByteArray.size_extract, Nat.min_self, frameHeaderSize]
     simp only [frameHeaderSize] at hshort
     omega
@@ -435,10 +435,10 @@ private theorem parseBufferedCursor_eq_reference (source : ByteArray) (offset : 
     have hheaderBound : offset + frameHeaderSize ≤ source.size := by omega
     rw [finishDecodeCursor_eq, parseBuffered.eq_def]
     unfold parseFrame?
-    rw [if_neg]
+    rw [ite_eq_right]
     · rw [decodeHeader_extract_suffix source offset hheaderBound]
       simp only
-      rw [if_pos]
+      rw [ite_eq_left]
       simp only [ByteArray.size_extract, Nat.min_self, frameHeaderSize]
       simp_all +zetaDelta only [frameHeaderSize]
       omega
@@ -468,10 +468,10 @@ private theorem parseBufferedCursor_eq_reference (source : ByteArray) (offset : 
       simp only [next, Nat.add_assoc]
     rw [parseBuffered.eq_def]
     unfold parseFrame?
-    rw [if_neg]
+    rw [ite_eq_right]
     · rw [decodeHeader_extract_suffix source offset hheaderBound]
       simp only
-      rw [if_neg]
+      rw [ite_eq_right]
       · rw [hpayload, hrest]
         exact ih
       · simp only [ByteArray.size_extract, Nat.min_self, frameHeaderSize]
@@ -630,7 +630,7 @@ theorem decodeHeader_encodeHeader_append {header : FrameHeader} {bs : ByteArray}
   have hsz : (headerBytes header ++ rest).size = 9 + rest.size := by
     rw [ByteArray.size_append, headerBytes_size]
   simp only [decodeHeader, bind, Except.bind, pure, Except.pure]
-  rw [if_neg (by simp only [frameHeaderSize]; omega)]
+  rw [ite_eq_right (by simp only [frameHeaderSize]; omega)]
   rw [readUInt24BE_headerBytes header rest hlen,
     readUInt32BE_headerBytes header rest hsid]
   rw [get!_append_left (i := 3) (by rw [headerBytes_size]; omega),
@@ -713,9 +713,9 @@ private theorem parseFrame?_encode {frame : Frame} {bs : ByteArray}
     rw [hsz]
     exact ByteArray.extract_append_eq_right hAsz.symm (by rw [hAsz])
   unfold parseFrame?
-  rw [if_neg (by simp only [frameHeaderSize, hsz]; omega)]
+  rw [ite_eq_right (by simp only [frameHeaderSize, hsz]; omega)]
   simp only [hdec]
-  rw [if_neg (by simp only [frameHeaderSize, hsz, hlen]; omega)]
+  rw [ite_eq_right (by simp only [frameHeaderSize, hsz, hlen]; omega)]
   rw [hpayload, hrest]
 
 /-- Non-dependent one-step unfolding of `parseBuffered`. -/

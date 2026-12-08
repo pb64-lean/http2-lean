@@ -7,6 +7,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- Bazel and Lake now build with Lean 4.35.0. Bazel uses the Nix toolchain
+  supplied by `rules_lean`, and both build systems pin the same `tls13-lean` revision.
+
 ## [0.1.0] - 2026-08-28
 
 ### Added
