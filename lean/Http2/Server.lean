@@ -64,6 +64,8 @@ structure TlsConfig where
   `now` from the system clock for each accepted connection. -/
   clientAuth : Option _root_.Tls.Server.ClientAuthPolicy := none
   cipherSuites : List _root_.Tls.CipherSuite := _root_.Tls.CipherSuite.all
+  /-- Total TLS handshake budget, including setup and the wait for ClientHello. -/
+  handshakeTimeoutMs : Nat := 10000
 
 /-- The terminal reason retained for a managed connection. -/
 inductive CloseCause where
@@ -178,38 +180,45 @@ private def startWire (write : ByteArray -> Async Unit)
   let task <- Async.toIO (wireLoop outbound write failure budget completions onError)
   pure { outbound, task, failure, budget, completions, stopToken }
 
-private def Wire.poison (wire : Wire) (error : IO.Error) : IO Unit := do
+/-- Settle application waiters independently of the socket write. The FIFO
+can still drain bytes already admitted, including the final GOAWAY. -/
+private def Wire.stopAdmission (wire : Wire) (error : IO.Error) : IO Unit := do
   wire.budget.close
   wire.completions.fail error
-  wire.failure.set (some error)
   discard <| wire.outbound.close.toBaseIO
+
+private def Wire.poison (wire : Wire) (error : IO.Error) : IO Unit := do
+  wire.failure.set (some error)
+  wire.stopAdmission error
   for _ in [:wire.budget.limits.maxItems] do
     let some request ← wire.outbound.tryRecv | break
     wire.budget.release request.bytes.size
   discard <| Http2.CancellationToken.cancel wire.stopToken
     (reason := Std.CancellationReason.shutdown)
 
+private def Wire.admissionError (wire : Wire) : IO IO.Error := do
+  -- A late producer must not discard a FIFO that is draining on shutdown.
+  if (← wire.budget.snapshot).closed then
+    return (← wire.failure.get).getD (IO.userError "HTTP/2 writer is closed")
+  let error := IO.userError "HTTP/2 writer queue capacity exceeded"
+  wire.poison error
+  return error
+
 private def Wire.send (wire : Wire) (bytes : ByteArray) : IO Unit := do
   unless bytes.isEmpty do
     unless ← wire.budget.reserve bytes.size do
-      let error := IO.userError "HTTP/2 writer queue capacity exceeded or writer closed"
-      wire.poison error
-      throw error
+      throw (← wire.admissionError)
     let admitted <- (Std.CloseableChannel.Sync.send wire.outbound { bytes }).toBaseIO
     match admitted with
     | .ok () => pure ()
     | .error _ =>
         wire.budget.release bytes.size
-        let error := (← wire.failure.get).getD (IO.userError "HTTP/2 writer is closed")
-        wire.poison error
-        throw error
+        throw (← wire.admissionError)
 
 private def Wire.enqueueAcknowledged (wire : Wire) (bytes : ByteArray) :
     IO (Except Error (IO.Promise (Except IO.Error Unit))) := do
   unless ← wire.budget.reserve bytes.size do
-    let error := IO.userError "HTTP/2 writer queue capacity exceeded or writer closed"
-    wire.poison error
-    return .error (transportError error)
+    return .error (transportError (← wire.admissionError))
   let completion : IO.Promise (Except IO.Error Unit) <- IO.Promise.new
   let id ← match ← wire.completions.register completion with
     | .ok id => pure id
@@ -224,9 +233,7 @@ private def Wire.enqueueAcknowledged (wire : Wire) (bytes : ByteArray) :
   | .ok () => pure (.ok completion)
   | .error _ =>
       wire.budget.release bytes.size
-      let error := (← wire.failure.get).getD (IO.userError "HTTP/2 writer is closed")
-      wire.poison error
-      pure (.error (transportError error))
+      pure (.error (transportError (← wire.admissionError)))
 
 private def awaitWrite (completion : IO.Promise (Except IO.Error Unit)) :
     Async (Except Error Unit) := do
@@ -242,10 +249,10 @@ private def Wire.sendAcknowledged (wire : Wire) (bytes : ByteArray) :
   | .error error => pure (.error error)
   | .ok completion => awaitWrite completion
 
-private def waitTaskWithin (task : AsyncTask alpha) (timeoutMs : Nat) : Async Bool := do
+private def waitTaskUntil (task : AsyncTask alpha) (deadlineMs : Nat) : Async Bool := do
   let mut finished <- IO.hasFinished task
-  for _ in [0:timeoutMs] do
-    if finished then break
+  for _ in [0:deadlineMs - (← IO.monoMsNow)] do
+    if finished || (← IO.monoMsNow) >= deadlineMs then break
     Async.sleep (Std.Time.Millisecond.Offset.ofNat 1)
     finished <- IO.hasFinished task
   pure finished
@@ -257,7 +264,7 @@ private def retireFinishedTask (task : AsyncTask alpha) : Async Unit := do
 private def drainWire (wire : Wire) : Async Unit := do
   wire.budget.close
   discard <| wire.outbound.close.toBaseIO
-  unless <- waitTaskWithin wire.task 200 do IO.cancel wire.task
+  unless <- waitTaskUntil wire.task ((← IO.monoMsNow) + 200) do IO.cancel wire.task
   wire.completions.fail (IO.userError "HTTP/2 writer stopped")
   for _ in [:wire.budget.limits.maxItems] do
     let some request ← wire.outbound.tryRecv | break
@@ -266,7 +273,7 @@ private def drainWire (wire : Wire) : Async Unit := do
 
 private def shutdownSocket (socket : TCP.Socket.Client) : Async Unit := do
   let task <- Async.toIO socket.shutdown
-  unless <- waitTaskWithin task 200 do IO.cancel task
+  unless <- waitTaskUntil task ((← IO.monoMsNow) + 200) do IO.cancel task
   retireFinishedTask task
 
 namespace TestSupport
@@ -1199,13 +1206,20 @@ private def cancelOwnedTunnels (connection : ActiveConnection) (failure : Error)
         }, owners.push tunnel.owner)
     set { state with closing := true, tunnels }
     pure owners
+  -- Cancellation alone cannot wake a tunnel suspended in awaitWrite. Keep
+  -- TLS retirement separate so an admitted terminal record can still drain.
+  if let some wire ← connection.wire.get then
+    wire.stopAdmission (IO.userError failure.message)
   for owner in owners do
     setTerminal owner (.error failure)
     signalInboundError owner failure
     if let some task <- owner.task.get then IO.cancel task
+  -- Share one bound across handlers, including those ignoring cancellation.
+  let deadlineMs := (← IO.monoMsNow) + 200
   for owner in owners do
     if let some task <- owner.task.get then
-      try discard <| Async.ofAsyncTask task catch _ => pure ()
+      discard <| waitTaskUntil task deadlineMs
+      retireFinishedTask task
 
 private def sendServerSettings (context : ConnectionContext) (config : Config)
     (applications : Applications) : IO Unit := do
@@ -1283,12 +1297,17 @@ private def nextPlainEvent (connection : ActiveConnection) (readSize : UInt64) :
     Selectable.case connection.stopToken.selector fun _ => pure .stop
   ]
 
+private def readClosedCause (context : ConnectionContext) : IO CloseCause := do
+  if let some error ← context.wire.failure.get then
+    return .transportError (toString error)
+  if ← context.stopToken.isCancelled then return .serverShutdown
+  return .peerClosed
+
 private partial def servePlainLoop (context : ConnectionContext)
     (connection : ActiveConnection) (applications : Applications) (config : Config) :
     Async Unit := do
   match <- nextPlainEvent connection config.readSize with
-  | .stop => reportCloseCause connection.closeCause .serverShutdown
-  | .received none => reportCloseCause connection.closeCause .peerClosed
+  | .stop | .received none => reportCloseCause connection.closeCause (← readClosedCause context)
   | .received (some bytes) =>
       if !bytes.isEmpty then
         match <- processPlaintext context applications bytes with
@@ -1304,50 +1323,25 @@ private partial def servePlainLoop (context : ConnectionContext)
       else
         servePlainLoop context connection applications config
 
-private inductive TlsConnectionEvent where
-  | received (bytes : Option ByteArray)
-  | writerFailed
-  | stop
-
-private def nextTlsEvent (connection : ActiveConnection)
-    (session : Http2.Tls.ServerSession) (readSize : UInt64) : Async TlsConnectionEvent := do
-  -- A close_notify can share a read with Finished or the last application data.
-  if ← session.peerClosed then return .received none
-  Selectable.one #[
-    Selectable.case (session.socket.recvSelector readSize) fun bytes => pure (.received bytes),
-    Selectable.case session.writerFailureSelector fun _ => pure .writerFailed,
-    Selectable.case connection.stopToken.selector fun _ => pure .stop
-  ]
-
 private partial def serveTlsLoop (context : ConnectionContext)
     (connection : ActiveConnection) (applications : Applications) (config : Config)
     (session : Http2.Tls.ServerSession) : Async Unit := do
-  match <- nextTlsEvent connection session config.readSize with
-  | .stop => reportCloseCause connection.closeCause .serverShutdown
-  | .writerFailed =>
-      let message := (← session.writerFailure?).map toString |>.getD
-        "TLS record writer stopped"
-      reportCloseCause connection.closeCause (.transportError message)
-  | .received none =>
-      session.receiveEOF
-      reportCloseCause connection.closeCause .peerClosed
-  | .received (some raw) =>
-      match <- session.feedInbound raw with
-      | none => reportCloseCause connection.closeCause .peerClosed
-      | some plaintext =>
-          if !plaintext.isEmpty then
-            match <- processPlaintext context applications plaintext with
-            | .error error =>
-                reportCloseCause connection.closeCause (.protocolError error)
-                return
-            | .ok () => pure ()
-          let closingAndDrained <- connection.state.atomically do
-            let state <- get
-            pure (state.closing && isDrainedState state)
-          if closingAndDrained then
-            reportCloseCause connection.closeCause .serverShutdown
-          else
-            serveTlsLoop context connection applications config session
+  -- recvApp owns the socket, cancellation and TLS writer failure race.
+  match ← session.recvApp config.readSize (some connection.stopToken) with
+  | none => reportCloseCause connection.closeCause (← readClosedCause context)
+  | some plaintext =>
+      match ← processPlaintext context applications plaintext with
+      | .error error =>
+          reportCloseCause connection.closeCause (.protocolError error)
+          return
+      | .ok () => pure ()
+      let closingAndDrained ← connection.state.atomically do
+        let state ← get
+        pure (state.closing && isDrainedState state)
+      if closingAndDrained then
+        reportCloseCause connection.closeCause .serverShutdown
+      else
+        serveTlsLoop context connection applications config session
 
 private def waitUntilPublished (gate : IO.Promise Unit) : Async Unit := do
   match <- Async.ofTask gate.result? with
@@ -1372,6 +1366,7 @@ private def freshTlsConfig (config : TlsConfig)
     signingKey
     signingEntropy := ← Http2.Tls.signingEntropy signingKey
     alpnProtocols := ["h2"]
+    requireAlpn := true
     clientAuth := ← config.clientAuth.mapM fun policy => do
       pure { policy with now := ← clock }
     cipherSuites := config.cipherSuites
@@ -1452,10 +1447,12 @@ private def serveTlsConnection (server : Server) (applications : Applications)
   let failure? <- try
       waitUntilPublished published
       if server.config.noDelay then connection.client.noDelay
+      -- Start one monotonic budget before sampling the certificate clock.
+      let deadlineMs := (← IO.monoMsNow) + tlsConfig.handshakeTimeoutMs
       let config <- freshTlsConfig tlsConfig
       let (session, leftover) <- Http2.Tls.ServerSession.establishWithLeftover
         connection.client config server.config.readSize (stopToken := some connection.stopToken)
-        (writerLimits := server.config.writerLimits)
+        (writerLimits := server.config.writerLimits) (deadlineMs := some deadlineMs)
       connection.tlsSession.set (some session)
       unless (← session.alpnSelected) == some "h2" do
         throw (IO.userError "TLS peer did not negotiate the h2 ALPN protocol")

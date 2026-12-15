@@ -98,59 +98,93 @@ private def asyncTaskSelector (task : AsyncTask α) : Selector α := {
   unregisterFn := pure ()
 }
 
-private def handshakeSendRetireTimeoutMs : Nat := 200
+/-- Each wait spends only the remaining part of the original monotonic budget.
+The timer is unregistered along with the losing selectors. -/
+private def selectUntil (cases : Array (Selectable α)) (deadlineMs : Option Nat)
+    (expired : α) : Async α := do
+  let some deadline := deadlineMs | return ← Selectable.one cases
+  let remaining := deadline - (← IO.monoMsNow)
+  if remaining == 0 then return expired
+  let timer ← Selector.sleep (Std.Time.Millisecond.Offset.ofNat remaining)
+  Selectable.one (cases.push (.case timer fun _ => pure expired))
 
-/-- Cancel the exact Lean send task and give it a bounded opportunity to
-observe completion. A libuv send already in flight can outlive that bound, but
-no TLS state-machine or cleanup continuation remains attached to it. -/
-private def cancelAndRetireHandshakeSend (task : AsyncTask Unit) : Async Unit := do
-  IO.cancel task
-  let mut finished ← IO.hasFinished task
-  for _ in [0:handshakeSendRetireTimeoutMs] do
-    if finished then break
-    Std.Async.sleep (Std.Time.Millisecond.Offset.ofNat 1)
-    finished ← IO.hasFinished task
-  if finished then
-    try Async.ofAsyncTask task catch _ => pure ()
+private def waitTaskWithin (task : AsyncTask α) (timeoutMs : Nat) : Async Bool := do
+  if ← IO.hasFinished task then return true
+  try
+    selectUntil #[.case (asyncTaskSelector task) fun _ => pure true]
+      (some ((← IO.monoMsNow) + timeoutMs)) false
+  catch _ => IO.hasFinished task
 
-private inductive HandshakeSendEvent where
-  | sent
+private def retireFinishedTask (task : AsyncTask α) : Async Unit := do
+  if ← IO.hasFinished task then
+    try discard <| Async.ofAsyncTask task catch _ => pure ()
+
+/-- Check both before submission and before handing an established connection
+to its next owner. A ready socket can win selection concurrently with stop. -/
+def checkHandshake (stopToken : Option Std.CancellationToken) (deadlineMs : Option Nat)
+    (phase : String) : IO Unit := do
+  if let some token := stopToken then
+    if ← token.isCancelled then throw (IO.userError s!"{phase} cancelled")
+  if let some deadline := deadlineMs then
+    if (← IO.monoMsNow) ≥ deadline then throw (IO.userError s!"{phase} timed out")
+
+private inductive HandshakeEvent where
+  | done
   | stop
+  | timeout
 
-/-- Race each handshake write against the sticky stop token. The owner retires
-the exact task on cancellation even when the peer never reads the flight. -/
-private def sendHandshakeBytes (socket : TCP.Socket.Client) (bytes : ByteArray)
-    (stopToken : Option Std.CancellationToken) (side : String) : Async Unit := do
-  match stopToken with
-  | none => socket.send bytes
-  | some token =>
-      let task ← Async.toIO (socket.send bytes)
-      let event ← Selectable.one #[
-        Selectable.case (asyncTaskSelector task) fun _ => pure HandshakeSendEvent.sent,
-        Selectable.case token.selector fun _ => pure HandshakeSendEvent.stop
-      ]
-      match event with
-      | .sent => pure ()
-      | .stop =>
-          cancelAndRetireHandshakeSend task
-          throw (IO.userError s!"TLS {side} handshake send cancelled")
+/-- Bound a connect or handshake send, retaining the exact task until completion
+or cancellation. A submitted native operation may outlive its Lean task. -/
+def runHandshakeIO (action : Async Unit) (stopToken : Option Std.CancellationToken)
+    (deadlineMs : Option Nat) (phase : String) : Async Unit := do
+  checkHandshake stopToken deadlineMs phase
+  if stopToken.isNone && deadlineMs.isNone then return ← action
+  let task ← Async.toIO action
+  let mut cases := #[Selectable.case (asyncTaskSelector task) fun _ => pure HandshakeEvent.done]
+  if let some token := stopToken then
+    cases := cases.push (.case token.selector fun _ => pure .stop)
+  match ← selectUntil cases deadlineMs .timeout with
+  | .done => checkHandshake stopToken deadlineMs phase
+  | event =>
+    IO.cancel task
+    let remaining := (deadlineMs.map (· - (← IO.monoMsNow))).getD 200
+    discard <| waitTaskWithin task (min remaining 200)
+    retireFinishedTask task
+    if let .stop := event then throw (IO.userError s!"{phase} cancelled")
+    throw (IO.userError s!"{phase} timed out")
 
 /-! ## Handshake drivers (run once, synchronously, at connection setup). -/
 
 private inductive ReadEvent where
   | received (chunk? : Option ByteArray)
   | stop
+  | timeout
+  | writerFailed
 
 private def nextReadEvent (socket : TCP.Socket.Client) (readSize : UInt64)
-    (stopToken : Option Std.CancellationToken) : Async ReadEvent :=
-  match stopToken with
-  | none => ReadEvent.received <$> socket.recv? readSize
-  | some token =>
-      Selectable.one #[
-        Selectable.case (socket.recvSelector readSize) fun chunk? =>
-          pure (ReadEvent.received chunk?),
-        Selectable.case token.selector fun _ => pure ReadEvent.stop
-      ]
+    (stopToken : Option Std.CancellationToken) (deadlineMs : Option Nat)
+    (failureToken : Option Std.CancellationToken := none) : Async ReadEvent := do
+  if stopToken.isNone && deadlineMs.isNone && failureToken.isNone then
+    return .received (← socket.recv? readSize)
+  let mut cases := #[Selectable.case (socket.recvSelector readSize) fun chunk? =>
+    pure (ReadEvent.received chunk?)]
+  if let some token := stopToken then
+    if ← token.isCancelled then return .stop
+    cases := cases.push (.case token.selector fun _ => pure .stop)
+  if let some token := failureToken then
+    if ← token.isCancelled then return .writerFailed
+    cases := cases.push (.case token.selector fun _ => pure .writerFailed)
+  selectUntil cases deadlineMs .timeout
+
+private def readHandshake (socket : TCP.Socket.Client) (readSize : UInt64)
+    (stopToken : Option Std.CancellationToken) (deadlineMs : Option Nat)
+    (phase : String) : Async (Option ByteArray) := do
+  match ← nextReadEvent socket readSize stopToken deadlineMs with
+  | .stop | .writerFailed => throw (IO.userError s!"{phase} cancelled")
+  | .timeout => throw (IO.userError s!"{phase} timed out")
+  | .received chunk =>
+    checkHandshake stopToken deadlineMs phase
+    pure chunk
 
 /-- Drive a client handshake to completion over `socket`. Sends ClientHello, then
 feeds server flights and writes each reply until the connection is established.
@@ -166,32 +200,33 @@ application stream, so the caller must hand them to whatever consumes the
 session before its first read. -/
 private partial def clientHandshakeLoop (socket : TCP.Socket.Client) (readSize : UInt64)
     (state : Client.State) (stopToken : Option Std.CancellationToken)
-    (leftover : ByteArray) : Async (Client.State × ByteArray) := do
+    (deadlineMs : Option Nat) (leftover : ByteArray) : Async (Client.State × ByteArray) := do
+  let phase := "TLS client handshake"
   if state.connected then
+    checkHandshake stopToken deadlineMs phase
     pure (state, leftover)
   else
-    let chunk ← match ← nextReadEvent socket readSize stopToken with
-      | .stop => throw (IO.userError "TLS client handshake cancelled")
-      | .received none =>
-          clientErr (.error .unexpectedEOF)
-      | .received (some chunk) => pure chunk
+    let some chunk ← readHandshake socket readSize stopToken deadlineMs phase
+      | clientErr (.error .unexpectedEOF)
+    let send := fun bytes => runHandshakeIO (socket.send bytes) stopToken deadlineMs phase
     let output ← match Client.feedWithFailure state chunk with
       | .ok output => pure output
       | .error failure =>
         if let .flush committed alert := clientReply failure then
-          flushFailure (fun bytes => sendHandshakeBytes socket bytes stopToken "client") committed alert
+          flushFailure send committed alert
         clientErr (.error failure.error)
     unless output.wireBytes.isEmpty do
-      sendHandshakeBytes socket output.wireBytes stopToken "client"
-    clientHandshakeLoop socket readSize output.state stopToken
+      send output.wireBytes
+    clientHandshakeLoop socket readSize output.state stopToken deadlineMs
       (leftover.append output.plaintext)
 
 def clientHandshake (socket : TCP.Socket.Client) (config : Client.Config)
-    (readSize : UInt64 := 16384) (stopToken : Option Std.CancellationToken := none) :
-    Async (Client.State × ByteArray) := do
+    (readSize : UInt64 := 16384) (stopToken : Option Std.CancellationToken := none)
+    (deadlineMs : Option Nat := none) : Async (Client.State × ByteArray) := do
+  checkHandshake stopToken deadlineMs "TLS client handshake"
   let hello ← clientErr (Client.start config)
-  sendHandshakeBytes socket hello.wireBytes stopToken "client"
-  clientHandshakeLoop socket readSize hello.state stopToken ByteArray.empty
+  runHandshakeIO (socket.send hello.wireBytes) stopToken deadlineMs "TLS client handshake"
+  clientHandshakeLoop socket readSize hello.state stopToken deadlineMs ByteArray.empty
 
 /-- Drive a server handshake to completion over `socket` (cooperatively — see
 `clientHandshakeLoop`). Waits for ClientHello, emits the server flight, then
@@ -206,32 +241,45 @@ those bytes desynchronizes the application stream, so the caller must hand them
 to whatever consumes the session before its first read. -/
 private partial def serverHandshakeLoop (socket : TCP.Socket.Client) (readSize : UInt64)
     (state : Server.State) (stopToken : Option Std.CancellationToken)
-    (leftover : ByteArray) : Async (Server.State × ByteArray) := do
+    (deadlineMs : Option Nat) (leftover : ByteArray) : Async (Server.State × ByteArray) := do
+  let phase := "TLS server handshake"
   if state.connected then
+    checkHandshake stopToken deadlineMs phase
     pure (state, leftover)
   else
-    let chunk ← match ← nextReadEvent socket readSize stopToken with
-      | .stop => throw (IO.userError "TLS server handshake cancelled")
-      | .received none =>
-          serverErr (.error .unexpectedEOF)
-      | .received (some chunk) => pure chunk
+    let some chunk ← readHandshake socket readSize stopToken deadlineMs phase
+      | serverErr (.error .unexpectedEOF)
+    let send := fun bytes => runHandshakeIO (socket.send bytes) stopToken deadlineMs phase
     let output ← match Server.feedWithFailure state chunk with
       | .ok output => pure output
       | .error failure =>
         if let .flush committed alert := serverReply failure then
-          flushFailure (fun bytes => sendHandshakeBytes socket bytes stopToken "server") committed alert
+          flushFailure send committed alert
         serverErr (.error failure.error)
     unless output.wireBytes.isEmpty do
-      sendHandshakeBytes socket output.wireBytes stopToken "server"
-    serverHandshakeLoop socket readSize output.state stopToken
+      send output.wireBytes
+    serverHandshakeLoop socket readSize output.state stopToken deadlineMs
       (leftover.append output.plaintext)
 
 def serverHandshake (socket : TCP.Socket.Client) (config : Server.Config)
-    (readSize : UInt64 := 16384) (stopToken : Option Std.CancellationToken := none) :
-    Async (Server.State × ByteArray) :=
-  serverHandshakeLoop socket readSize (Server.start config) stopToken ByteArray.empty
+    (readSize : UInt64 := 16384) (stopToken : Option Std.CancellationToken := none)
+    (deadlineMs : Option Nat := none) : Async (Server.State × ByteArray) :=
+  serverHandshakeLoop socket readSize (Server.start config) stopToken deadlineMs ByteArray.empty
 
 /-! ## Sessions. -/
+
+private def writeTimeout : IO.Error := IO.userError "TLS record write timed out"
+
+private def recordWriterStoppedError : IO.Error :=
+  IO.userError "TLS record writer was stopped"
+
+private def checkWriteDeadline (deadlineMs : Option Nat) : IO Unit := do
+  if let some deadline := deadlineMs then
+    if (← IO.monoMsNow) ≥ deadline then throw writeTimeout
+
+private structure WriteDeadline where
+  atMs : Nat
+  terminate : BaseIO Unit
 
 private structure RecordAckWaiter where
   sequence : Nat
@@ -242,18 +290,56 @@ private structure RecordAckState where
   /-- Last batch granted permission to start, including an in-flight send. -/
   submitted : Nat := 0
   completed : Nat := 0
+  /-- The exact task returned by the transport, including after suspension. -/
   activeSend? : Option (AsyncTask Unit) := none
-  failure : Option IO.Error := none
+  /-- The first writer error. An owner abort alone only fails the ACKs. -/
+  writerFailure : Option IO.Error := none
   waiters : Array RecordAckWaiter := #[]
+  /-- Track each timed write from admission until its sender observes the ACK.
+  Socket completion can precede even the registration of the waiter. -/
+  deadlines : Array (Nat × WriteDeadline) := #[]
+  /-- A local fatal alert may drain behind the one already submitted batch.
+  An owner abort still wakes application waiters without retracting the alert. -/
+  drainingAlert : Bool := false
+  ackFailure : Option IO.Error := none
   /-- A terminal batch can only be admitted when it is next to submit. -/
   alertOffset? : Option Nat := none
 
-private structure RecordWriter where
-  task : AsyncTask Unit
-  failure : IO.Ref (Option IO.Error)
+/-- Select the public error and the pending ACKs' outcome in one transition.
+Only an already committed local alert may keep the transport running. -/
+private def RecordAckState.fail (state : RecordAckState) (error? : Option IO.Error)
+    (preserveAlert : Bool := false) : BaseIO RecordAckState := do
+  -- Abort can beat writerLoop to the ACK lock. A failed send also rules
+  -- out draining an alert, even if an earlier abort already woke senders.
+  if state.writerFailure.isNone && (error?.isNone || state.drainingAlert) then
+    if let some task := state.activeSend? then
+      if ← IO.hasFinished task then
+        if let .error err := task.get then
+          return { state with writerFailure := some err, ackFailure := some err, drainingAlert := false }
+  let state := { state with drainingAlert := preserveAlert && state.drainingAlert }
+  if state.ackFailure.isSome then return state
+  return { state with writerFailure := error?, ackFailure := some (error?.getD recordWriterStoppedError) }
+
+/-- A failed application ACK fences transport submission once alert draining ends. -/
+private def RecordAckState.failure (state : RecordAckState) : Option IO.Error :=
+  if state.drainingAlert then none else state.ackFailure
+
+private def RecordAckState.expiredWrite? (state : RecordAckState) (through : Nat) :
+    BaseIO (Option WriteDeadline) := do
+  if state.deadlines.isEmpty then return none
+  let now ← IO.monoMsNow
+  return (state.deadlines.find? fun (seq, deadline) => seq ≤ through && deadline.atMs ≤ now).map Prod.snd
+
+private structure WriterControl where
   failureToken : Std.CancellationToken
   acknowledgements : Std.Mutex RecordAckState
   budget : Http2.WriterBudget
+
+private def WriterControl.failure? (control : WriterControl) : BaseIO (Option IO.Error) :=
+  control.acknowledgements.atomically do pure (← get).writerFailure
+
+private structure RecordWriter extends WriterControl where
+  task : AsyncTask Unit
 
 structure ClientSession where
   socket : TCP.Socket.Client
@@ -273,32 +359,68 @@ structure ServerSession where
   reaches the socket before retirement, subject to the bounded drain deadline. -/
   private writer : RecordWriter
 
-private def completeRecordWrite (acknowledgements : Std.Mutex RecordAckState) : IO Unit := do
-  let ready ← acknowledgements.atomically do
+/-- Fence the FIFO at both submission and completion. An expired ACK must
+stop later batches even when its sender hasn't installed a timer yet. -/
+private def withNextRecord {α : Type} (acks : Std.Mutex RecordAckState) (stopped : α)
+    (action : RecordAckState → Nat → Std.AtomicT RecordAckState IO α) : IO α := do
+  let (result, expired?) ← acks.atomically do
     let state ← get
-    if state.failure.isSome then return #[]
-    let completed := state.completed + 1
-    let mut ready := #[]
-    let mut pending := #[]
-    for waiter in state.waiters do
-      if waiter.sequence ≤ completed then
-        ready := ready.push waiter.promise
-      else
-        pending := pending.push waiter
-    set { state with completed, activeSend? := none, waiters := pending }
-    pure ready
-  for promise in ready do
-    promise.resolve (.ok ())
+    if state.failure.isSome then return (stopped, none)
+    let next := state.completed + 1
+    if state.ackFailure.isNone then
+      if let some deadline ← state.expiredWrite? next then
+        set (← state.fail (some writeTimeout))
+        return (stopped, some deadline)
+    return (← action state next, none)
+  if let some deadline := expired? then
+    -- Enqueue takes the session lock first. Never take it under the ACK lock.
+    deadline.terminate
+    throw writeTimeout
+  return result
 
-private def failRecordWrites (acknowledgements : Std.Mutex RecordAckState)
-    (error : IO.Error) : IO Unit := do
-  let (waiters, activeSend?) ← acknowledgements.atomically do
+/-- Keep waiters visible across synchronous callbacks. Every publisher uses
+the same completed prefix and the first ACK failure for the remaining writes.
+Only retire the waiters covered by this snapshot. -/
+private def publishRecordAcks (acks : Std.Mutex RecordAckState) : BaseIO Unit := do
+  let snapshot ← acks.atomically get
+  if snapshot.waiters.isEmpty then return
+  for waiter in snapshot.waiters do
+    if waiter.sequence ≤ snapshot.completed then
+      waiter.promise.resolve (.ok ())
+    else if let some error := snapshot.ackFailure then
+      waiter.promise.resolve (.error error)
+  acks.atomically do
     let state ← get
-    set { state with failure := some error, waiters := #[], activeSend? := none }
-    pure (state.waiters, state.activeSend?)
-  if let some task := activeSend? then IO.cancel task
-  for waiter in waiters do
-    waiter.promise.resolve (.error error)
+    let waiters := if snapshot.ackFailure.isSome then #[]
+      else state.waiters.filter (·.sequence > snapshot.completed)
+    set { state with waiters }
+
+private def completeRecordWrite (acknowledgements : Std.Mutex RecordAckState) : IO Unit := do
+  withNextRecord acknowledgements () fun state completed => do
+    if state.ackFailure.isSome then
+      -- A local alert may finish after its owner's application ACKs failed.
+      set { state with activeSend? := none }
+    else
+      set { state with completed, activeSend? := none }
+  publishRecordAcks acknowledgements
+
+/-- Return true when the transport must be stopped as well. An owner can
+fence acknowledgements while leaving a local alert for bounded retirement. -/
+private def failRecordWrites (acknowledgements : Std.Mutex RecordAckState)
+    (error? : Option IO.Error) (preserveAlert : Bool := false) : IO Bool := do
+  let stop ← acknowledgements.atomically do
+    let state ← (← get).fail error? preserveAlert
+    -- Completed batches can still have callers about to collect their ACKs.
+    -- Stopping on the first timeout must not let a later one report success.
+    let deadlines := state.deadlines.filter (·.1 ≤ state.completed)
+    if state.drainingAlert then
+      set { state with deadlines }
+      return false
+    if let some task := state.activeSend? then IO.cancel task
+    set { state with deadlines, activeSend? := none }
+    return true
+  publishRecordAcks acknowledgements
+  return stop
 
 private def discardRecordQueue (outbound : Std.CloseableChannel ByteArray)
     (budget : Http2.WriterBudget) : BaseIO Unit := do
@@ -306,94 +428,89 @@ private def discardRecordQueue (outbound : Std.CloseableChannel ByteArray)
     let some bytes ← outbound.tryRecv | break
     budget.release bytes.size
 
-/-- Claim the batch under the lock, then start the transport outside it.
-An abort either takes the registered task or wins the race to registration.
-In both cases the writer still owns the charge until the send completes. -/
-private def submitRecord (acks : Std.Mutex RecordAckState) (write : ByteArray → Async Unit)
+/-- Publish the first writer error before waking either senders or readers.
+Owner cancellation alone does not overwrite the transport's diagnosis. -/
+private def WriterControl.stop (control : WriterControl)
+    (outbound : Std.CloseableChannel ByteArray) (error? : Option IO.Error := none)
+    (preserveAlert : Bool := false) : IO Bool := do
+  let stop ← failRecordWrites control.acknowledgements error? preserveAlert
+  if stop then
+    control.budget.close
+    discard <| outbound.close.toBaseIO
+    discardRecordQueue outbound control.budget
+  discard <| Http2.CancellationToken.cancel control.failureToken .shutdown
+  return stop
+
+private def abortRecordWriter (writer : RecordWriter)
+    (outbound : Std.CloseableChannel ByteArray) (error? : Option IO.Error := none)
+    (preserveAlert : Bool := false) : IO Unit := do
+  if ← writer.stop outbound error? preserveAlert then IO.cancel writer.task
+
+/-- Claim the batch under the ACK lock, then start I/O unlocked. Like
+`socket.send`, `write` must initiate I/O without blocking and return its
+`AsyncTask` for registration. If abort wins the race, cancel it on return. -/
+private def submitRecord (control : WriterControl) (write : ByteArray → Async Unit)
     (bytes : ByteArray) : IO (Option (AsyncTask Unit × Option ByteArray)) := do
-  let permission ← acks.atomically do
-    let state ← get
-    if state.failure.isSome then return none
+  let acks := control.acknowledgements
+  let some offset? ← withNextRecord acks none fun state next => do
     -- Both parts of a terminal batch share one sequence and acknowledgement.
-    set { state with submitted := state.completed + 1, alertOffset? := none }
+    set { state with submitted := next, alertOffset? := none }
     return some state.alertOffset?
-  let some offset? := permission | return none
+    | return none
   let (first, alert?) := match offset? with
     | some offset => (bytes.extract 0 offset, some (bytes.extract offset bytes.size))
     | none => (bytes, none)
   let task ← Async.toIO (write first)
   let registered ← acks.atomically do
     let state ← get
-    if state.failure.isSome then return false
+    if state.failure.isSome then
+      IO.cancel task
+      return false
     set { state with activeSend? := some task }
     return true
-  unless registered do IO.cancel task
+  unless registered do return none
   return some (task, alert?)
 
 /-- Drain the FIFO cooperatively. A terminal alert in the same budget
 reservation as a committed reply has its own write, conditional on success. -/
 private partial def writerLoop (write : ByteArray → Async Unit)
-    (outbound : Std.CloseableChannel ByteArray) (failure : IO.Ref (Option IO.Error))
-    (failureToken : Std.CancellationToken)
-    (acknowledgements : Std.Mutex RecordAckState) (budget : Http2.WriterBudget) : Async Unit := do
-  match ← await (← outbound.recv) with
-  | none => pure ()
-  | some bytes =>
-      let some (task, alert?) ← submitRecord acknowledgements write bytes
-        | budget.release bytes.size
-      let outcome ← try
-          Async.ofAsyncTask task
-          if let some alert := alert? then
-            if let some (sent, _) ← submitRecord acknowledgements write alert then
-              Async.ofAsyncTask sent
-          pure (Except.ok ())
-        catch error => pure (Except.error error)
-      budget.release bytes.size
-      match outcome with
-      | .ok () =>
-          completeRecordWrite acknowledgements
-          writerLoop write outbound failure failureToken acknowledgements budget
-      | .error err =>
-        budget.close
-        failure.set (some err)
-        failRecordWrites acknowledgements err
-        discard <| outbound.close.toBaseIO
-        discardRecordQueue outbound budget
-        discard <| Http2.CancellationToken.cancel failureToken
-          (reason := Std.CancellationReason.shutdown)
+    (outbound : Std.CloseableChannel ByteArray) (control : WriterControl) : Async Unit := do
+  let some bytes ← await (← outbound.recv) | return
+  try
+    try
+      let some (task, alert?) ← submitRecord control write bytes | return
+      Async.ofAsyncTask task
+      if let some alert := alert? then
+        let some (sent, _) ← submitRecord control write alert | return
+        Async.ofAsyncTask sent
+    finally
+      control.budget.release bytes.size
+    completeRecordWrite control.acknowledgements
+  catch error =>
+    discard <| control.stop outbound (some error)
+    return
+  writerLoop write outbound control
 
 private def startWriterWith (write : ByteArray → Async Unit)
     (outbound : Std.CloseableChannel ByteArray)
     (limits : Http2.WriterLimits) : IO RecordWriter := do
-  let failure ← IO.mkRef (none : Option IO.Error)
-  let failureToken ← Std.CancellationToken.new
-  let acknowledgements ← Std.Mutex.new {}
-  let budget ← Http2.WriterBudget.create limits
-  let task ← Async.toIO
-    (writerLoop write outbound failure failureToken acknowledgements budget)
-  pure {
-    task := task,
-    failure := failure,
-    failureToken := failureToken,
-    acknowledgements := acknowledgements
-    budget
-  }
+  let control : WriterControl := {
+    failureToken := ← Std.CancellationToken.new
+    acknowledgements := ← Std.Mutex.new {}
+    budget := ← Http2.WriterBudget.create limits }
+  let task ← Async.toIO (writerLoop write outbound control)
+  pure { control with task }
 
 private def startWriter (socket : TCP.Socket.Client)
     (outbound : Std.CloseableChannel ByteArray) (limits : Http2.WriterLimits) : IO RecordWriter :=
   startWriterWith socket.send outbound limits
 
 private def enqueueRecord (writer : RecordWriter) (outbound : Std.CloseableChannel ByteArray)
-    (bytes : ByteArray) (alertOffset? : Option Nat := none) : IO Nat := do
+    (bytes : ByteArray) (alertOffset? : Option Nat := none)
+    (deadline? : Option WriteDeadline := none) : IO Nat := do
   unless ← writer.budget.reserve bytes.size do
     let error := IO.userError "TLS writer queue capacity exceeded or writer closed"
-    writer.budget.close
-    writer.failure.set (some error)
-    failRecordWrites writer.acknowledgements error
-    discard <| outbound.close.toBaseIO
-    discardRecordQueue outbound writer.budget
-    discard <| Http2.CancellationToken.cancel writer.failureToken
-      (reason := Std.CancellationReason.shutdown)
+    abortRecordWriter writer outbound (some error)
     throw error
   let sequence? : Except IO.Error Nat ← writer.acknowledgements.atomically do
     let state ← get
@@ -401,21 +518,33 @@ private def enqueueRecord (writer : RecordWriter) (outbound : Std.CloseableChann
     | some error => pure (.error error)
     | none =>
         let sequence := state.enqueued + 1
-        set { state with enqueued := sequence, alertOffset? }
+        -- Register timed writes before making the bytes visible to the FIFO.
+        -- The sender may be descheduled before it starts awaiting its ACK.
+        let deadlines := match deadline? with
+          | some deadline => state.deadlines.push (sequence, deadline)
+          | none => state.deadlines
+        let next := { state with enqueued := sequence, alertOffset?, deadlines }
+        -- Sealing may have crossed this or an earlier batch's deadline.
+        -- Check under the same lock that grants the next sequence.
+        if (← next.expiredWrite? sequence).isSome then
+          set (← state.fail (some writeTimeout))
+          return .error writeTimeout
+        set next
         pure (.ok sequence)
   let sequence ← match sequence? with
     | .ok sequence => pure sequence
     | .error error =>
       writer.budget.release bytes.size
+      abortRecordWriter writer outbound (some error)
       throw error
   let sent ← (Std.CloseableChannel.Sync.send outbound bytes).toBaseIO
   match sent with
   | .ok () => pure sequence
   | .error _ =>
     writer.budget.release bytes.size
-    let error := (← writer.failure.get).getD
+    let error := (← writer.failure?).getD
       (IO.userError "TLS record writer is closed")
-    failRecordWrites writer.acknowledgements error
+    abortRecordWriter writer outbound (some error)
     throw error
 
 /-- The caller has already committed the TLS state that sealed these bytes.
@@ -429,29 +558,35 @@ private def enqueueOrTerminate {σ : Type} (writer : RecordWriter)
     modify terminate
     throw error
 
-private def awaitRecordWrite (writer : RecordWriter) (sequence : Nat) : Async Unit := do
-  let promise : IO.Promise (Except IO.Error Unit) ← IO.Promise.new
-  let registered? : Except IO.Error Bool ← writer.acknowledgements.atomically do
+private def awaitRecordWrite (writer : RecordWriter) (sequence : Nat)
+    (deadlineMs : Option Nat := none) : Async Unit := do
+  let (promise?, checkDeadlines) ← writer.acknowledgements.atomically do
     let state ← get
-    match state.failure with
-    | some error => pure (.error error)
-    | none =>
-        if sequence ≤ state.completed then
-          pure (.ok false)
-        else
-          set { state with waiters := state.waiters.push { sequence := sequence, promise := promise } }
-          pure (.ok true)
-  match registered? with
-  | .error error => throw error
-  | .ok false => pure ()
-  | .ok true =>
-      match ← Async.ofTask promise.result? with
-      | some (.ok ()) => pure ()
-      | some (.error error) => throw error
-      | none => throw (IO.userError "TLS record write acknowledgement was dropped")
-
-private def recordWriterStoppedError : IO.Error :=
-  IO.userError "TLS record writer was stopped"
+    checkWriteDeadline deadlineMs
+    if (← state.expiredWrite? sequence).isSome then throw writeTimeout
+    let checkDeadlines := deadlineMs.isSome || !state.deadlines.isEmpty
+    -- A subsequent failure cannot revoke this batch's socket completion.
+    if sequence ≤ state.completed then return (none, checkDeadlines)
+    if let some error := state.ackFailure then throw error
+    let promise ← IO.Promise.new
+    set { state with waiters := state.waiters.push { sequence, promise } }
+    pure (some promise, checkDeadlines)
+  if let some promise := promise? then
+    if deadlineMs.isNone then
+      Async.ofPromise (pure promise)
+    else
+      let task := AsyncTask.ofPromise promise
+      let done ← selectUntil #[.case (asyncTaskSelector task) fun _ => pure true] deadlineMs false
+      unless done do throw writeTimeout
+  if checkDeadlines then
+    -- Even a ready ACK can race an earlier sender's deadline. Retire this
+    -- deadline atomically with the final check, including fast completions.
+    writer.acknowledgements.atomically do
+      let state ← get
+      if (← state.expiredWrite? sequence).isSome then throw writeTimeout
+      checkWriteDeadline deadlineMs
+      if deadlineMs.isSome then
+        set { state with deadlines := state.deadlines.filter (·.1 != sequence) }
 
 /-- Reject oversized batches before sealing any record. Predict rotation with
 the engine's own sequence predicate, including a possible mid-write update.
@@ -481,39 +616,57 @@ private def checkApplicationSize (writer : RecordWriter) (size : Nat)
 can fall between any two records, even within a single caller's buffer. -/
 private def enqueueApplication {σ : Type} (mutex : Std.Mutex σ)
     (writer : RecordWriter) (outbound : Std.CloseableChannel ByteArray)
-    (bytes : ByteArray) (terminate : σ → σ) (writeKeys? : σ → Option Record.TrafficKeys)
+    (bytes : ByteArray) (deadlineMs : Option Nat) (terminate : σ → σ)
+    (writeKeys? : σ → Option Record.TrafficKeys)
     (rotate : σ → IO (σ × ByteArray))
     (protect : σ → ByteArray → IO (σ × ByteArray)) : IO Nat := do
   mutex.atomically do
-    let mut state ← get
-    checkApplicationSize writer bytes.size (writeKeys? state)
-    let mut wire := ByteArray.empty
-    for offset in [0:bytes.size:Record.maxPlaintextLength] do
-      if (writeKeys? state).any (·.shouldRekey) then
-        let (next, update) ← rotate state
-        wire := wire ++ update
+    try
+      checkWriteDeadline deadlineMs
+      -- A stalled transport may still hold an expired write whose caller
+      -- has not yet installed its timer. Reject a later send immediately.
+      writer.acknowledgements.atomically do
+        let state ← get
+        if (← state.expiredWrite? state.enqueued).isSome then throw writeTimeout
+      let mut state ← get
+      checkApplicationSize writer bytes.size (writeKeys? state)
+      let mut wire := ByteArray.empty
+      for offset in [0:bytes.size:Record.maxPlaintextLength] do
+        if (writeKeys? state).any (·.shouldRekey) then
+          let (next, update) ← rotate state
+          wire := wire ++ update
+          state := next
+        let chunk := bytes.extract offset (offset + Record.maxPlaintextLength)
+        let (next, record) ← protect state chunk
+        wire := wire ++ record
         state := next
-      let chunk := bytes.extract offset (offset + Record.maxPlaintextLength)
-      let (next, record) ← protect state chunk
-      wire := wire ++ record
-      state := next
-    set state
-    enqueueOrTerminate writer outbound wire terminate
+      checkWriteDeadline deadlineMs
+      set state
+      let deadline? := deadlineMs.map fun atMs =>
+        { atMs, terminate := mutex.atomically (modify terminate) : WriteDeadline }
+      enqueueRecord writer outbound wire (deadline? := deadline?)
+    catch error =>
+      -- Even a synchronous failure before sealing is fatal to the application
+      -- stream. Publish it through the same selector as a failed socket send.
+      modify terminate
+      abortRecordWriter writer outbound (some error) (preserveAlert := true)
+      throw error
 
-/-- Stop admission, wake every acknowledged sender, and request cancellation of
-the exact writer task.  This is deliberately synchronous so a transport abort
-does not need to launch an unowned cleanup task.  A native TCP write already in
-flight has no cancellation primitive in the pinned socket API and can outlive
-the Lean task's cancellation request. -/
-private def abortRecordWriter (writer : RecordWriter)
-    (outbound : Std.CloseableChannel ByteArray) : IO Unit := do
-  writer.budget.close
-  failRecordWrites writer.acknowledgements recordWriterStoppedError
-  discard <| outbound.close.toBaseIO
-  discardRecordQueue outbound writer.budget
-  discard <| Http2.CancellationToken.cancel writer.failureToken
-    (reason := Std.CancellationReason.shutdown)
-  IO.cancel writer.task
+private def terminateSession {σ : Type} (mutex : Std.Mutex σ) (terminate : σ → σ)
+    (writer : RecordWriter) (outbound : Std.CloseableChannel ByteArray)
+    (writeError? : Option IO.Error := none) : IO Unit :=
+  mutex.atomically do
+    modify terminate
+    abortRecordWriter writer outbound writeError? (preserveAlert := true)
+
+private def awaitApplicationWrite {σ : Type} (mutex : Std.Mutex σ) (terminate : σ → σ)
+    (writer : RecordWriter) (outbound : Std.CloseableChannel ByteArray)
+    (sequence : Nat) (deadlineMs : Option Nat) : Async Unit := do
+  try
+    awaitRecordWrite writer sequence deadlineMs
+  catch error =>
+    terminateSession mutex terminate writer outbound (some error)
+    throw error
 
 private def finishFailure (writer : RecordWriter) (outbound : Std.CloseableChannel ByteArray)
     (reply : Unit → FailureReply) : IO Unit := do
@@ -523,8 +676,10 @@ private def finishFailure (writer : RecordWriter) (outbound : Std.CloseableChann
   let abort ← writer.acknowledgements.atomically do
     let state ← get
     if state.failure.isSome then return true
-    if state.enqueued == state.submitted then return false
-    set { state with failure := some recordWriterStoppedError }
+    if state.enqueued == state.submitted then
+      set { state with drainingAlert := true }
+      return false
+    set (← state.fail none)
     return true
   if abort then return ← abortRecordWriter writer outbound
   match reply () with
@@ -539,18 +694,6 @@ private def finishFailure (writer : RecordWriter) (outbound : Std.CloseableChann
     writer.budget.close
     discard <| outbound.close.toBaseIO
 
-private def waitTaskWithin (task : AsyncTask α) (timeoutMs : Nat) : Async Bool := do
-  let mut finished ← IO.hasFinished task
-  for _ in [0:timeoutMs] do
-    if finished then break
-    Std.Async.sleep (Std.Time.Millisecond.Offset.ofNat 1)
-    finished ← IO.hasFinished task
-  pure finished
-
-private def retireFinishedTask (task : AsyncTask α) : Async Unit := do
-  if ← IO.hasFinished task then
-    try discard <| Async.ofAsyncTask task catch _ => pure ()
-
 private def drainRecordWriter (writer : RecordWriter)
     (outbound : Std.CloseableChannel ByteArray) : Async Unit := do
   writer.budget.close
@@ -561,14 +704,70 @@ private def drainRecordWriter (writer : RecordWriter)
 
 private def joinRecordWriter (writer : RecordWriter)
     (outbound : Std.CloseableChannel ByteArray) : Async Unit := do
-  writer.budget.close
-  discard <| outbound.close.toBaseIO
-  try Async.ofAsyncTask writer.task catch _ => pure ()
+  if ← writer.acknowledgements.atomically do pure (← get).drainingAlert then
+    drainRecordWriter writer outbound
+  else
+    writer.budget.close
+    discard <| outbound.close.toBaseIO
+    try Async.ofAsyncTask writer.task catch _ => pure ()
 
 private def shutdownSocket (socket : TCP.Socket.Client) : Async Unit := do
   let task ← Async.toIO socket.shutdown
   unless ← waitTaskWithin task 200 do IO.cancel task
   retireFinishedTask task
+
+/-- Like `recvSelector.tryFn`, but give libuv one zero-timeout poll to report
+readiness. Checking immediately after registration can miss queued TCP bytes.
+Only the readiness watch is cancelled, never a receive that could consume data. -/
+private def pollRead (socket : TCP.Socket.Client) (readSize : UInt64) :
+    Async (Option ReadEvent) := do
+  let ready ← socket.native.waitReadable
+  try
+    Async.sleep 0
+    unless ← ready.isResolved do return none
+    unless ← Async.ofPromise (pure ready) do return some (.received none)
+  finally
+    socket.native.cancelRecv
+  return some (.received (← socket.recv? readSize))
+
+/-- A control record can schedule a reciprocal KeyUpdate without producing
+plaintext. Its writer failure must wake the next socket wait, even if the
+peer sends nothing else. -/
+private partial def recvApplication (socket : TCP.Socket.Client) (writer : RecordWriter)
+    (peerClosed : IO Bool) (receiveEOF terminate : IO Unit) (feed : ByteArray → IO (Option ByteArray))
+    (readSize : UInt64) (stopToken : Option Std.CancellationToken) (deadlineMs : Option Nat)
+    (shouldWait : IO Bool := pure true) : Async (Option ByteArray) := do
+  if let some error ← writer.failure? then throw error
+  let event? ← if ← peerClosed then
+      pure (some (ReadEvent.received none))
+    else if ← shouldWait then
+      some <$> nextReadEvent socket readSize stopToken deadlineMs (some writer.failureToken)
+    else do
+      checkHandshake stopToken deadlineMs "HTTP/1 TLS handoff"
+      pollRead socket readSize
+  let some event := event? | do
+    -- The reciprocal KeyUpdate may have failed during the empty poll.
+    if let some error ← writer.failure? then throw error
+    return some .empty
+  match event with
+  | .stop => pure none
+  | .timeout => throw (IO.userError "TLS read timed out")
+  | .writerFailed => throw ((← writer.failure?).getD recordWriterStoppedError)
+  | .received chunk? =>
+    let result ← match chunk? with
+      | none => receiveEOF; pure none
+      | some raw => feed raw
+    if let some error ← writer.failure? then throw error
+    if result.any (·.isEmpty) then
+      return ← recvApplication socket writer peerClosed receiveEOF terminate feed
+        readSize stopToken deadlineMs shouldWait
+    -- Both plaintext and authenticated EOF can race the deadline. Neither
+    -- can be put back into the stream once consumed.
+    if let some deadline := deadlineMs then
+      if (← IO.monoMsNow) ≥ deadline then
+        terminate
+        throw (IO.userError "TLS read timed out")
+    return result
 
 namespace TestSupport
 
@@ -578,8 +777,9 @@ structure WriterProbe where
   join : Async Unit
   stats : BaseIO Http2.WriterStats
 
-/-- Runs the production TLS record queue and exact sequence acknowledgements
-against a deterministic transport; no substitute reservation-only model. -/
+/-- Run the production TLS queue and acknowledgements against a test transport.
+Like `socket.send`, `write` must start I/O without blocking and return its
+`AsyncTask` so the writer can register it for cancellation. -/
 def startWriter (write : ByteArray → Async Unit) (limits : Http2.WriterLimits) : IO WriterProbe := do
   let outbound ← Std.CloseableChannel.new
   let writer ← startWriterWith write outbound limits
@@ -603,13 +803,18 @@ Finished).  The caller must feed those bytes to the session's consumer before
 its first read; discarding them loses the head of the application stream. -/
 def establishWithLeftover (socket : TCP.Socket.Client) (config : Client.Config)
     (readSize : UInt64 := 16384) (stopToken : Option Std.CancellationToken := none)
-    (writerLimits : Http2.WriterLimits := {}) :
+    (writerLimits : Http2.WriterLimits := {}) (deadlineMs : Option Nat := none) :
     Async (ClientSession × ByteArray) := do
   writerLimits.validate
-  let (state, leftover) ← clientHandshake socket config readSize stopToken
+  let (state, leftover) ← clientHandshake socket config readSize stopToken deadlineMs
   let outbound ← Std.CloseableChannel.new
   let stateMutex ← Std.Mutex.new state
   let writer ← startWriter socket outbound writerLimits
+  try checkHandshake stopToken deadlineMs "TLS client handshake"
+  catch error =>
+    abortRecordWriter writer outbound
+    drainRecordWriter writer outbound
+    throw error
   pure ({
     socket := socket
     state := stateMutex
@@ -623,9 +828,9 @@ only when the peer cannot send such data. Callers that accept 0.5-RTT data must
 use `establishWithLeftover`. -/
 @[deprecated establishWithLeftover +typeChanged (since := "2026-08-05")]
 def establish (socket : TCP.Socket.Client) (config : Client.Config)
-    (readSize : UInt64 := 16384) (stopToken : Option Std.CancellationToken := none) :
-    Async ClientSession := do
-  let (session, _) ← establishWithLeftover socket config readSize stopToken
+    (readSize : UInt64 := 16384) (stopToken : Option Std.CancellationToken := none)
+    (deadlineMs : Option Nat := none) : Async ClientSession := do
+  let (session, _) ← establishWithLeftover socket config readSize stopToken (deadlineMs := deadlineMs)
   pure session
 
 /-- The ALPN protocol the peer selected, if any. -/
@@ -659,19 +864,20 @@ def receiveEOF (session : ClientSession) : IO Unit :=
         abortRecordWriter session.writer session.outbound
       clientErr (.error error)
 
-/-- Resolves exactly when the client record writer's socket send fails. -/
+/-- Resolves when a send fails or the writer is stopped. -/
 def writerFailureSelector (session : ClientSession) : Std.Async.Selector Unit :=
   session.writer.failureToken.selector
 
-/-- The socket error that stopped the client record writer, if any. -/
+/-- The first synchronous or asynchronous writer failure, if any. -/
 def writerFailure? (session : ClientSession) : IO (Option IO.Error) :=
-  session.writer.failure.get
+  session.writer.failure?
 
 def writerStats (session : ClientSession) : BaseIO Http2.WriterStats :=
   session.writer.budget.snapshot
 
-private def enqueue (session : ClientSession) (bytes : ByteArray) : IO Nat :=
-  enqueueApplication session.state session.writer session.outbound bytes
+private def enqueue (session : ClientSession) (bytes : ByteArray)
+    (deadlineMs : Option Nat := none) : IO Nat :=
+  enqueueApplication session.state session.writer session.outbound bytes deadlineMs
     Client.State.terminate (·.writeKeys?)
     (fun state => do
       let out ← clientErr (Client.requestKeyUpdate state false)
@@ -684,15 +890,24 @@ private def enqueue (session : ClientSession) (bytes : ByteArray) : IO Nat :=
 def send (session : ClientSession) (bytes : ByteArray) : IO Unit := do
   unless bytes.isEmpty do discard <| session.enqueue bytes
 
-/-- Wait for the socket write of the entire batch, including any KeyUpdate. -/
-def sendAcknowledged (session : ClientSession) (bytes : ByteArray) : Async Unit := do
+/-- Wait for the entire batch, including any KeyUpdate, until an optional
+absolute `IO.monoMsNow` deadline. Timeout terminates the connection. -/
+def sendAcknowledged (session : ClientSession) (bytes : ByteArray)
+    (deadlineMs : Option Nat := none) : Async Unit := do
   unless bytes.isEmpty do
-    let sequence ← session.enqueue bytes
-    awaitRecordWrite session.writer sequence
+    awaitApplicationWrite session.state Client.State.terminate session.writer session.outbound
+      (← session.enqueue bytes deadlineMs) deadlineMs
 
-/-- Process transport bytes and enqueue any reply. Return the last plaintext
-before reporting authenticated EOF, even if both arrived in the same chunk. -/
-def feedInbound (session : ClientSession) (chunk : ByteArray) : IO (Option ByteArray) :=
+private def rejectUnsolicited (session : ClientSession) (state : Client.State)
+    (committed : ByteArray) : Std.AtomicT Client.State IO Unit := do
+  set state.terminate
+  finishFailure session.writer session.outbound fun () =>
+    let alert := Client.sealFatalAlert state 10
+    .flush committed ((alert.toOption.map (·.wireBytes)).getD .empty)
+  throw (IO.userError "unsolicited TLS application data before HTTP/1 request")
+
+private def feed (session : ClientSession) (beforeRequest : Bool) (chunk : ByteArray) :
+    IO (Option ByteArray) :=
   session.state.atomically do
     let state ← get
     match Client.feedWithFailure state chunk with
@@ -702,6 +917,10 @@ def feedInbound (session : ClientSession) (chunk : ByteArray) : IO (Option ByteA
         finishFailure session.writer session.outbound (fun () => clientReply failure)
       clientErr (.error failure.error)
     | .ok output =>
+      -- Commit a reciprocal KeyUpdate and the alert together. A separately
+      -- queued response could otherwise look like a gap in the write epoch.
+      if beforeRequest && !output.plaintext.isEmpty then
+        rejectUnsolicited session output.state output.wireBytes
       set output.state
       unless output.wireBytes.isEmpty do
         discard <| enqueueOrTerminate session.writer session.outbound output.wireBytes Client.State.terminate
@@ -709,6 +928,39 @@ def feedInbound (session : ClientSession) (chunk : ByteArray) : IO (Option ByteA
         pure none
       else
         pure (some output.plaintext)
+
+/-- Process transport bytes and enqueue any reply. Return the last plaintext
+before reporting authenticated EOF, even if both arrived in the same chunk. -/
+def feedInbound (session : ClientSession) (chunk : ByteArray) : IO (Option ByteArray) :=
+  feed session false chunk
+
+/-- Skip control records under one optional absolute `IO.monoMsNow` deadline.
+Return none on authenticated close or explicit cancellation. A timeout or
+record-writer failure raises an error. -/
+def recvApp (session : ClientSession) (readSize : UInt64 := 16384)
+    (stopToken : Option Std.CancellationToken := none)
+    (deadlineMs : Option Nat := none) : Async (Option ByteArray) :=
+  recvApplication session.socket session.writer session.peerClosed session.receiveEOF
+    (terminateSession session.state Client.State.terminate session.writer session.outbound)
+    session.feedInbound readSize stopToken deadlineMs
+
+/-- Strict HTTP/1 handoff. Poll for readable records at each boundary and
+finish partial records under the original deadline. A ticket
+or other control record is legal, but a response before the first request
+is a fatal unexpected_message. HTTP/2 must instead retain eager SETTINGS.
+The caller owns the sole reader and supplies an absolute monotonic deadline. -/
+def ensureNoUnsolicitedApplicationData (session : ClientSession)
+    (leftover : ByteArray) (deadlineMs : Nat)
+    (stopToken : Option Std.CancellationToken := none) : Async Unit := do
+  unless leftover.isEmpty do
+    liftM (m := IO) <| session.state.atomically do rejectUnsolicited session (← get) .empty
+  let result ← recvApplication session.socket session.writer session.peerClosed session.receiveEOF
+    (terminateSession session.state Client.State.terminate session.writer session.outbound)
+    (feed session true) 16384 stopToken (some deadlineMs)
+    (session.state.atomically do pure (!(← get).decoder.buffered.isEmpty))
+  checkHandshake stopToken (some deadlineMs) "HTTP/1 TLS handoff"
+  if let some error ← session.writerFailure? then throw error
+  if result.isNone then throw (IO.userError "TLS peer closed before HTTP/1 request")
 
 /-- Enqueue a close_notify (best effort). -/
 def closeNotify (session : ClientSession) : IO Unit := do
@@ -721,11 +973,10 @@ def closeNotify (session : ClientSession) : IO Unit := do
           discard <| enqueueOrTerminate session.writer session.outbound output.wireBytes Client.State.terminate
     | .error _ => pure ()
 
-/-- Promptly stop the session writer and wake any callers waiting for exact
-record acknowledgement.  Resource retirement remains the responsibility of
-`close`, which owns the corresponding writer join and socket shutdown. -/
+/-- Wake senders and stop ordinary writes immediately. A local fatal alert
+retains its bounded drain opportunity in `close` or `retireOwned`. -/
 def abort (session : ClientSession) : IO Unit :=
-  abortRecordWriter session.writer session.outbound
+  abortRecordWriter session.writer session.outbound (preserveAlert := true)
 
 /-- Gracefully close the session without parking a worker: enqueue close_notify,
 bound and retire the exact record-writer task, then bound the exact socket
@@ -738,11 +989,9 @@ def close (session : ClientSession) : Async Unit := do
   drainRecordWriter session.writer session.outbound
   shutdownSocket session.socket
 
-/-- Retire under an external lifecycle owner. Unlike `close`, this operation
-does not create internal timeout children: it directly joins the exact record
-writer and then directly awaits write-side shutdown. The owner must call
-`abort` to wake an obstructed acknowledged writer before cancelling its retained
-retirement task at its own deadline. -/
+/-- Retire under an external lifecycle owner. Bound the local fatal alert
+drain, otherwise join the exact writer directly. The owner calls `abort`
+before cancelling its retained retirement task at its own deadline. -/
 def retireOwned (session : ClientSession) : Async Unit := do
   try session.closeNotify catch _ => pure ()
   joinRecordWriter session.writer session.outbound
@@ -761,13 +1010,18 @@ to the session's consumer before its first read; discarding them loses the head
 of the application stream. -/
 def establishWithLeftover (socket : TCP.Socket.Client) (config : Server.Config)
     (readSize : UInt64 := 16384) (stopToken : Option Std.CancellationToken := none)
-    (writerLimits : Http2.WriterLimits := {}) :
+    (writerLimits : Http2.WriterLimits := {}) (deadlineMs : Option Nat := none) :
     Async (ServerSession × ByteArray) := do
   writerLimits.validate
-  let (state, leftover) ← serverHandshake socket config readSize stopToken
+  let (state, leftover) ← serverHandshake socket config readSize stopToken deadlineMs
   let outbound ← Std.CloseableChannel.new
   let stateMutex ← Std.Mutex.new state
   let writer ← startWriter socket outbound writerLimits
+  try checkHandshake stopToken deadlineMs "TLS server handshake"
+  catch error =>
+    abortRecordWriter writer outbound
+    drainRecordWriter writer outbound
+    throw error
   pure ({ socket := socket, state := stateMutex, outbound := outbound, writer := writer },
     leftover)
 
@@ -776,9 +1030,9 @@ plaintext coalesced with the client's Finished flight. Servers whose clients
 may coalesce an application record must use `establishWithLeftover`. -/
 @[deprecated establishWithLeftover +typeChanged (since := "2026-08-05")]
 def establish (socket : TCP.Socket.Client) (config : Server.Config)
-    (readSize : UInt64 := 16384) (stopToken : Option Std.CancellationToken := none) :
-    Async ServerSession := do
-  let (session, _) ← establishWithLeftover socket config readSize stopToken
+    (readSize : UInt64 := 16384) (stopToken : Option Std.CancellationToken := none)
+    (deadlineMs : Option Nat := none) : Async ServerSession := do
+  let (session, _) ← establishWithLeftover socket config readSize stopToken (deadlineMs := deadlineMs)
   pure session
 
 /-- The ALPN protocol negotiated with the client, if any (e.g. "h2"). -/
@@ -811,19 +1065,20 @@ def receiveEOF (session : ServerSession) : IO Unit :=
         abortRecordWriter session.writer session.outbound
       serverErr (.error error)
 
-/-- Resolves exactly when the record writer's socket send fails. -/
+/-- Resolves when a send fails or the writer is stopped. -/
 def writerFailureSelector (session : ServerSession) : Std.Async.Selector Unit :=
   session.writer.failureToken.selector
 
-/-- The socket error that stopped the record writer, if any. -/
+/-- The first synchronous or asynchronous writer failure, if any. -/
 def writerFailure? (session : ServerSession) : IO (Option IO.Error) :=
-  session.writer.failure.get
+  session.writer.failure?
 
 def writerStats (session : ServerSession) : BaseIO Http2.WriterStats :=
   session.writer.budget.snapshot
 
-private def enqueue (session : ServerSession) (bytes : ByteArray) : IO Nat :=
-  enqueueApplication session.state session.writer session.outbound bytes
+private def enqueue (session : ServerSession) (bytes : ByteArray)
+    (deadlineMs : Option Nat := none) : IO Nat :=
+  enqueueApplication session.state session.writer session.outbound bytes deadlineMs
     Server.State.terminate (·.writeKeys?)
     (fun state => do
       let out ← serverErr (Server.requestKeyUpdate state false)
@@ -836,11 +1091,13 @@ private def enqueue (session : ServerSession) (bytes : ByteArray) : IO Nat :=
 def send (session : ServerSession) (bytes : ByteArray) : IO Unit := do
   unless bytes.isEmpty do discard <| session.enqueue bytes
 
-/-- Wait for the socket write of the entire batch, including any KeyUpdate. -/
-def sendAcknowledged (session : ServerSession) (bytes : ByteArray) : Async Unit := do
+/-- Wait for the entire batch, including any KeyUpdate, until an optional
+absolute `IO.monoMsNow` deadline. Timeout terminates the connection. -/
+def sendAcknowledged (session : ServerSession) (bytes : ByteArray)
+    (deadlineMs : Option Nat := none) : Async Unit := do
   unless bytes.isEmpty do
-    let sequence ← session.enqueue bytes
-    awaitRecordWrite session.writer sequence
+    awaitApplicationWrite session.state Server.State.terminate session.writer session.outbound
+      (← session.enqueue bytes deadlineMs) deadlineMs
 
 /-- Process transport bytes and enqueue any reply. Return the last plaintext
 before reporting authenticated EOF, even if both arrived in the same chunk. -/
@@ -862,23 +1119,15 @@ def feedInbound (session : ServerSession) (chunk : ByteArray) : IO (Option ByteA
       else
         pure (some output.plaintext)
 
-/-- Receive one non-empty application chunk on demand, skipping control
-records. Return none on authenticated close or explicit cancellation only. -/
-partial def recvApp (session : ServerSession) (readSize : UInt64 := 16384)
-    (stopToken : Option Std.CancellationToken := none) : Async (Option ByteArray) := do
-  if ← session.peerClosed then
-    session.receiveEOF
-    return none
-  match ← nextReadEvent session.socket readSize stopToken with
-  | .stop => pure none
-  | .received none =>
-      session.receiveEOF
-      pure none
-  | .received (some raw) =>
-      match ← session.feedInbound raw with
-      | none => pure none
-      | some plaintext =>
-          if plaintext.isEmpty then recvApp session readSize stopToken else pure (some plaintext)
+/-- Skip control records under one optional absolute `IO.monoMsNow` deadline.
+Return none on authenticated close or explicit cancellation. A timeout or
+record-writer failure raises an error. -/
+def recvApp (session : ServerSession) (readSize : UInt64 := 16384)
+    (stopToken : Option Std.CancellationToken := none)
+    (deadlineMs : Option Nat := none) : Async (Option ByteArray) :=
+  recvApplication session.socket session.writer session.peerClosed session.receiveEOF
+    (terminateSession session.state Server.State.terminate session.writer session.outbound)
+    session.feedInbound readSize stopToken deadlineMs
 
 def closeNotify (session : ServerSession) : IO Unit := do
   session.state.atomically do
@@ -890,9 +1139,10 @@ def closeNotify (session : ServerSession) : IO Unit := do
           discard <| enqueueOrTerminate session.writer session.outbound output.wireBytes Server.State.terminate
     | .error _ => pure ()
 
-/-- Promptly stop the session writer and wake acknowledged senders. -/
+/-- Wake senders and stop ordinary writes immediately. A local fatal alert
+retains its bounded drain opportunity in `close` or `retireOwned`. -/
 def abort (session : ServerSession) : IO Unit :=
-  abortRecordWriter session.writer session.outbound
+  abortRecordWriter session.writer session.outbound (preserveAlert := true)
 
 /-- Close the record queue and cooperatively await its exact writer. The normal
 path preserves wire order through the last sealed record (GOAWAY/close_notify);

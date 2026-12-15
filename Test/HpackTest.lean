@@ -332,10 +332,21 @@ def testDynamicTableSizeUpdateEmitted : IO Unit := do
     "tables should stay in sync across a size update"
 
 def testIntegerImplementationBound : IO Unit := do
-  let maximum : Nat := 18446744073709551615
+  let maximum : Nat := 2 ^ 64 - 1
   let encoded ← expectErrorOk (Http2.Hpack.encodeInteger 7 0 maximum)
-  let decoded ← expectErrorOk (Http2.Hpack.decodeInteger 7 encoded 0)
+  let decoded ← expectErrorOk (Http2.Hpack.decodeInteger 7 (encoded ++ bytes [0xff]) 0)
   expectEq decoded.value maximum "maximum supported HPACK integer did not round trip"
+  expectEq decoded.next encoded.size "maximum HPACK integer consumed residual bytes"
+  match Http2.Hpack.encodeInteger 7 0 (maximum + 1) with
+  | .error error =>
+      expectEq error.scope ErrorScope.localInput "oversized HPACK integer is invalid local input"
+  | .ok _ => throw (IO.userError "HPACK encoder accepted 2^64")
+  -- The shortest encoding of 2^64 uses the same number of digits as the maximum.
+  let overflow := bytes (0x7f :: 0x81 :: (List.replicate 8 0xff ++ [1]))
+  match Http2.Hpack.decodeInteger 7 overflow 0 with
+  | .error error =>
+      expectEq error.code ErrorCode.compressionError "HPACK integer overflow used the wrong error code"
+  | .ok _ => throw (IO.userError "HPACK decoder accepted 2^64")
   let adversarial := bytes (0x7f :: (List.replicate 100 0x80 ++ [0]))
   match Http2.Hpack.decodeInteger 7 adversarial 0 with
   | .error error =>

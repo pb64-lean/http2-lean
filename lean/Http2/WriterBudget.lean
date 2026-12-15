@@ -64,9 +64,14 @@ def WriterBudget.close (budget : WriterBudget) : BaseIO Unit :=
 def WriterBudget.snapshot (budget : WriterBudget) : BaseIO WriterStats :=
   budget.state.atomically get
 
+private structure PendingWrite where
+  id : Nat
+  promise : IO.Promise (Except IO.Error Unit)
+  result? : Option (Except IO.Error Unit) := none
+
 private structure CompletionState where
   nextId : Nat := 0
-  pending : Array (Nat × IO.Promise (Except IO.Error Unit)) := #[]
+  pending : Array PendingWrite := #[]
   failure : Option IO.Error := none
 
 /-- Completion ownership is independent of the writer continuation: cancellation
@@ -87,24 +92,36 @@ def WriterCompletions.register (owner : WriterCompletions)
     | some error => pure (.error error)
     | none =>
       let id := state.nextId
-      set { state with nextId := id + 1, pending := state.pending.push (id, promise) }
+      set { state with nextId := id + 1, pending := state.pending.push { id, promise } }
       pure (.ok id)
 
+/-- Decide under the lock, but keep the decision visible until publication.
+`resolve` can run synchronous listeners that re-enter this registry. A racing
+publisher can safely resolve the same promise with the same result. -/
 def WriterCompletions.settle (owner : WriterCompletions) (id : Nat)
     (result : Except IO.Error Unit) : BaseIO Unit := do
-  let promise? ← owner.state.atomically do
+  let some (promise, outcome) ← owner.state.atomically do
     let state ← get
-    let found := state.pending.find? (fun entry => entry.1 == id)
-    set { state with pending := state.pending.filter (fun entry => entry.1 != id) }
-    pure (found.map (·.2))
-  if let some promise := promise? then promise.resolve result
+    let some i := state.pending.findFinIdx? (·.id == id) | return none
+    let entry := state.pending[i]
+    let outcome := entry.result?.getD (state.failure.elim result Except.error)
+    set { state with pending := state.pending.set i { entry with result? := some outcome } }
+    return some (entry.promise, outcome)
+    | return
+  promise.resolve outcome
+  owner.state.atomically do
+    modify fun state => { state with pending := state.pending.filter (·.id != id) }
 
 def WriterCompletions.fail (owner : WriterCompletions) (error : IO.Error) : BaseIO Unit := do
-  let pending ← owner.state.atomically do
+  let (pending, error) ← owner.state.atomically do
     let state ← get
-    set { state with failure := state.failure.or (some error), pending := #[] }
-    pure state.pending
-  for (_, promise) in pending do promise.resolve (.error error)
+    let error := state.failure.getD error
+    set { state with failure := some error }
+    pure (state.pending, error)
+  for entry in pending do
+    entry.promise.resolve (entry.result?.getD (.error error))
+  -- Failure closed registration before the snapshot, so it covered every ACK.
+  owner.state.atomically do modify fun state => { state with pending := #[] }
 
 def WriterCompletions.pendingCount (owner : WriterCompletions) : BaseIO Nat :=
   owner.state.atomically do pure (← get).pending.size

@@ -50,10 +50,15 @@ private def encodeIntegerRest (value : Nat) (out : ByteArray) : ByteArray :=
   termination_by value
   decreasing_by omega
 
+private def maximumInteger : Nat := 2 ^ 64 - 1
+
+/-- Encode a nonnegative HPACK integer within the decoder's 64-bit limit. -/
 def encodeInteger (prefixBits : Nat) (prefixMask : Nat) (value : Nat) :
     Except Error ByteArray :=
   if prefixBits == 0 || prefixBits > 8 then
     .error (Error.invalidArgument "HPACK integer prefix width must be between 1 and 8 bits")
+  else if value > maximumInteger then
+    .error (Error.invalidArgument "HPACK integer exceeds the 64-bit implementation limit")
   else if value < prefixMax prefixBits then
     .ok (ByteArray.empty.push (UInt8.ofNat (prefixMask + value)))
   else
@@ -64,38 +69,22 @@ private def decodeIntegerRest (bytes : ByteArray) (offset value shift : Nat) :
     Except Error IntegerResult :=
   if offset >= bytes.size then
     .error (Error.compression "truncated HPACK integer")
-  else if bytes[offset]!.toNat < 128 then
-    .ok { value := value + ((bytes[offset]!.toNat % 128) * (2 ^ shift)), next := offset + 1 }
-  else
-    decodeIntegerRest bytes (offset + 1)
-      (value + ((bytes[offset]!.toNat % 128) * (2 ^ shift))) (shift + 7)
-  termination_by bytes.size - offset
-  decreasing_by omega
-
-private def maximumDecodedInteger : Nat := 18446744073709551615
-
-private def decodeIntegerRestBounded (bytes : ByteArray) (offset value shift : Nat) :
-    Except Error IntegerResult :=
-  if offset >= bytes.size then
-    .error (Error.compression "truncated HPACK integer")
   else if shift > 63 then
     .error (Error.compression "HPACK integer exceeds the 64-bit implementation limit")
   else
     let byte := bytes[offset]!.toNat
     let digit := byte % 128
     let scale := 2 ^ shift
-    if digit > (maximumDecodedInteger - value) / scale then
+    if digit > (maximumInteger - value) / scale then
       .error (Error.compression "HPACK integer exceeds the 64-bit implementation limit")
     else
       let nextValue := value + digit * scale
       if byte < 128 then
         .ok { value := nextValue, next := offset + 1 }
       else
-        decodeIntegerRestBounded bytes (offset + 1) nextValue (shift + 7)
+        decodeIntegerRest bytes (offset + 1) nextValue (shift + 7)
   termination_by bytes.size - offset
   decreasing_by omega
-
-attribute [implemented_by decodeIntegerRestBounded] decodeIntegerRest
 
 def decodeInteger (prefixBits : Nat) (bytes : ByteArray) (offset : Nat) :
     Except Error IntegerResult :=
@@ -873,13 +862,13 @@ the encoded value scaled into the accumulator, and stops exactly at the end
 of the emitted bytes. -/
 private theorem decodeIntegerRest_encodeIntegerRest (value : Nat) (out : ByteArray) :
     ∀ (rest : ByteArray) (base shift : Nat),
+      shift ≤ 63 → base + value * 2 ^ shift ≤ maximumInteger →
       decodeIntegerRest (encodeIntegerRest value out ++ rest) out.size base shift
         = .ok { value := base + value * 2 ^ shift,
                 next := (encodeIntegerRest value out).size } := by
   fun_induction encodeIntegerRest value out
   next value out hge ih =>
-    intro rest base shift
-    have hb : UInt8.ofNat (value % 128 + 128) = UInt8.ofNat (value % 128 + 128) := rfl
+    intro rest base shift hshift hbound
     generalize hbdef : UInt8.ofNat (value % 128 + 128) = b at *
     have hpush : (out.push b).size = out.size + 1 := ByteArray.size_push
     have hsize : (out.push b).size < (encodeIntegerRest (value / 128) (out.push b)).size :=
@@ -898,14 +887,13 @@ private theorem decodeIntegerRest_encodeIntegerRest (value : Nat) (out : ByteArr
       rw [← hbdef]
       simp only [UInt8.toNat_ofNat', Nat.reducePow]
       omega
-    rw [decodeIntegerRest.eq_def]
-    rw [ite_eq_right (by omega)]
-    rw [hbyte]
-    rw [ite_eq_right (by omega)]
-    have hmod : (b.toNat % 128) = value % 128 := by omega
-    rw [hmod]
-    have hoff : out.size + 1 = (out.push b).size := hpush.symm
-    rw [hoff, ih rest (base + value % 128 * 2 ^ shift) (shift + 7)]
+    -- A continuation implies the remaining value contributes at least 2^(shift + 7).
+    have hnextShift : shift + 7 < 64 := by
+      apply (Nat.pow_lt_pow_iff_right (a := 2) (by decide)).mp
+      rw [Nat.pow_add, Nat.mul_comm]
+      apply Nat.lt_of_le_of_lt (Nat.mul_le_mul_right _ hge)
+      unfold maximumInteger at hbound
+      omega
     have harith : base + value % 128 * 2 ^ shift + value / 128 * 2 ^ (shift + 7)
         = base + value * 2 ^ shift := by
       rw [Nat.pow_add]
@@ -916,9 +904,18 @@ private theorem decodeIntegerRest_encodeIntegerRest (value : Nat) (out : ByteArr
         simp only [Nat.reducePow]
         omega
       rw [h2]
-    rw [harith]
+    have hnext : base + value % 128 * 2 ^ shift + value / 128 * 2 ^ (shift + 7)
+        ≤ maximumInteger := by rw [harith]; exact hbound
+    have hdigit : value % 128 ≤ (maximumInteger - base) / 2 ^ shift :=
+      (Nat.le_div_iff_mul_le (Nat.two_pow_pos shift)).mpr
+        (Nat.le_sub_of_add_le' (Nat.le_trans (Nat.le_add_right ..) hnext))
+    have hmod : b.toNat % 128 = value % 128 := by omega
+    rw [decodeIntegerRest.eq_def, ite_eq_right (by omega), ite_eq_right (by omega), hbyte]
+    dsimp only
+    rw [hmod, ite_eq_right (Nat.not_lt_of_le hdigit), ite_eq_right (by omega)]
+    rw [← hpush, ih rest _ _ (by omega) hnext, harith]
   next value out hlt =>
-    intro rest base shift
+    intro rest base shift hshift hbound
     generalize hbdef : UInt8.ofNat value = b at *
     have hpush : (out.push b).size = out.size + 1 := ByteArray.size_push
     have happsz : (out.push b ++ rest).size = (out.push b).size + rest.size :=
@@ -931,12 +928,12 @@ private theorem decodeIntegerRest_encodeIntegerRest (value : Nat) (out : ByteArr
       rw [← hbdef]
       simp only [UInt8.toNat_ofNat', Nat.reducePow]
       omega
-    rw [decodeIntegerRest.eq_def]
-    rw [ite_eq_right (by omega)]
-    rw [hbyte]
-    rw [ite_eq_left (by omega)]
-    have hmod : (b.toNat % 128) = value := by omega
-    rw [hmod, hpush.symm]
+    have hdigit : value ≤ (maximumInteger - base) / 2 ^ shift :=
+      (Nat.le_div_iff_mul_le (Nat.two_pow_pos shift)).mpr (Nat.le_sub_of_add_le' hbound)
+    have hmod : b.toNat % 128 = value := by omega
+    rw [decodeIntegerRest.eq_def, ite_eq_right (by omega), ite_eq_right (by omega), hbyte]
+    dsimp only
+    rw [hmod, ite_eq_right (Nat.not_lt_of_le hdigit), ite_eq_left (by omega), hpush.symm]
 
 /-- HPACK integer roundtrip with residual bytes: decoding
 `encodeInteger prefixBits prefixMask value ++ rest` at offset 0 recovers
@@ -957,6 +954,8 @@ theorem decodeInteger_encodeInteger {prefixBits prefixMask value : Nat}
   split at henc
   next => cases henc
   next hguard =>
+    split at henc
+    · cases henc
     split at henc
     next hsmall =>
       cases henc
@@ -1022,12 +1021,11 @@ theorem decodeInteger_encodeInteger {prefixBits prefixMask value : Nat}
       have hoff : (0 : Nat) + 1 = (ByteArray.empty.push
           (UInt8.ofNat (prefixMask + prefixMax prefixBits))).size := by rw [hb]
       rw [hoff]
-      rw [decodeIntegerRest_encodeIntegerRest (value - prefixMax prefixBits) _ rest
-        (prefixMax prefixBits) 0]
       have hval : prefixMax prefixBits + (value - prefixMax prefixBits) * 2 ^ 0 = value := by
         simp only [Nat.pow_zero, Nat.mul_one]
         omega
-      rw [hval]
+      rw [decodeIntegerRest_encodeIntegerRest (value - prefixMax prefixBits) _ rest
+        (prefixMax prefixBits) 0 (by decide) (by omega), hval]
 
 /-!
 #### Shared byte-array and integer-encoding helpers
@@ -1044,6 +1042,8 @@ private theorem encodeInteger_ok_size {prefixBits prefixMask value : Nat} {encod
   split at henc
   next => cases henc
   next =>
+    split at henc
+    · cases henc
     split at henc
     next =>
       cases henc
@@ -1069,6 +1069,8 @@ private theorem encodeInteger_raw_head {value : Nat} {encoded : ByteArray}
   split at henc
   next => cases henc
   next =>
+    split at henc
+    · cases henc
     split at henc
     next hsmall =>
       cases henc
@@ -1918,6 +1920,8 @@ private theorem encodeInteger_huffman_head {value : Nat} {encoded : ByteArray}
   split at henc
   next => cases henc
   next =>
+    split at henc
+    · cases henc
     split at henc
     next hsmall =>
       cases henc

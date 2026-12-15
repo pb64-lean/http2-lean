@@ -114,12 +114,226 @@ private def acceptOne (handshake : TCP.Socket.Client → Async α) :
 
 /-- Accept one connection with fragmented handshake reads. The caller joins
 the handshake task on both the positive and negative paths. -/
-private def listen (mtls : Bool := false) :
+private def listen (mtls : Bool := false) (protocol : String := "h2") :
     IO (Std.Net.SocketAddress × AsyncTask Http2.Tls.ServerSession) := do
-  let config ← serverConfig ["h2"] mtls
+  let config ← serverConfig [protocol] mtls
   acceptOne fun socket => do
     let (session, _) ← Http2.Tls.ServerSession.establishWithLeftover socket config 97
     pure session
+
+private def testBootstrapDeadline : IO Unit := do
+  -- Leave the TCP connection in the listen queue without sending ServerHello.
+  let listener ← TCP.Socket.Server.mk
+  listener.bind (Http2.Server.loopback 0)
+  listener.listen 1
+  let address ← listener.getSockName
+  let deadline := (← IO.monoMsNow) + 250
+  let error ← try
+      let bootstrap ← Http2.Client.bootstrapTls { address } clientConfig (some deadline)
+      Async.block bootstrap.close
+      pure "succeeded"
+    catch error => pure (toString error)
+  check (error.contains "timed out" && (← IO.monoMsNow) >= deadline)
+    s!"silent TLS bootstrap did not respect the absolute deadline ({error})"
+  check (← listener.tryAccept).isSome "client did not connect to silent peer"
+
+private def testManagedHandshakeDeadline : IO Unit := do
+  let server ← Http2.Server.serveTlsApplications {} {
+    identity? := some (← serverIdentity)
+    clientAuth := some (← clientAuth)
+    handshakeTimeoutMs := 100
+  } { address := Http2.Server.loopback 0 }
+  let socket ← TCP.Socket.Client.mk
+  try
+    Async.block (socket.connect server.localAddress)
+    let deadline := (← IO.monoMsNow) + 3000
+    while (← IO.monoMsNow) < deadline do
+      if let some record := (← Http2.Server.closedConnectionRecords server).back? then
+        let .transportError message := record.cause
+          | throw (IO.userError s!"unexpected TLS close cause {repr record.cause}")
+        check (message.contains "TLS server handshake timed out")
+          s!"unexpected silent peer error ({message})"
+        return
+      IO.sleep 1
+    throw (IO.userError "silent client outlived the managed TLS handshake deadline")
+  finally
+    try Async.block socket.shutdown catch _ => pure ()
+    Http2.Server.shutdown server
+    Http2.Server.wait server (some 3000)
+
+private def withBootstrap (protocol : String)
+    (action : Http2.Client.TlsBootstrap → Http2.Tls.ServerSession → IO Unit) : IO Unit := do
+  let (address, task) ← listen (protocol := protocol)
+  let bootstrap ← Http2.Client.bootstrapTls { address }
+    { clientConfig with alpnProtocols := #[protocol] }
+  try
+    let server ← Async.block (Async.ofAsyncTask task)
+    try action bootstrap server finally Async.block server.close
+  finally Async.block bootstrap.close
+
+/-- Seal with real handshake keys. Feed the precise prefix that would have
+accompanied Finished, then deliver the suffix through the socket. This
+exercises the handoff independently of TCP packet boundaries. -/
+private def splitRecord (client : Http2.Tls.ClientSession) (server : Http2.Tls.ServerSession)
+    (kind : Tls.Record.ContentType) (bytes : ByteArray) (split padding : Nat)
+    (requestUpdate : Bool := false) : IO ByteArray := do
+  let wire ← server.state.atomically do
+    let state ← get
+    let (state, control) ← if requestUpdate then do
+        let update ← IO.ofExcept (Tls.Server.requestKeyUpdate state true)
+        pure (update.state, update.wireBytes)
+      else pure (state, ByteArray.empty)
+    let some keys := state.writeKeys? | throw (IO.userError "missing server traffic keys")
+    let (keys, wire) ← IO.ofExcept (Tls.Record.«seal» keys kind bytes padding)
+    set { state with writeKeys? := some keys }
+    pure (control ++ wire)
+  if padding > 0 then check (wire.size == 16406) "wrong padded record size"
+  let some initial ← client.feedInbound (wire.extract 0 split)
+    | throw (IO.userError "unexpected peer close")
+  if split < wire.size then
+    check (initial.isEmpty && (← client.state.atomically get).decoder.buffered.size == split)
+      "incomplete record did not survive the handoff"
+    Async.block (server.socket.send (wire.extract split wire.size))
+  pure initial
+
+private def feedCloseNotify (client : Http2.Tls.ClientSession) (server : Http2.Tls.ServerSession) :
+    IO Unit := do
+  let alert ← server.state.atomically do
+    let output ← IO.ofExcept (Tls.Server.closeNotify (← get))
+    set output.state
+    pure output.wireBytes
+  check (← client.feedInbound alert).isNone "missing close_notify"
+
+/-- One-byte handshake reads leave the decoder exactly at Finished. Send the
+next record in the same write so it is already readable when bootstrap checks
+the socket. The padded response cannot fit in a single 16 KiB poll. -/
+private def testHttp1Bootstrap (response : ByteArray) : IO Unit := do
+  let cases : List (Option (Tls.Record.ContentType × ByteArray × Nat) × String) := [
+    (some (.applicationData, response, 16384 - response.size), "unsolicited TLS application data"),
+    (some (.alert, ⟨#[1, 0]⟩, 0), "TLS peer closed before HTTP/1 request"),
+    (none, toString Tls.Client.Error.unexpectedEOF)]
+  for (record?, expected) in cases do
+    let config ← serverConfig ["http/1.1"] false
+    let (address, task) ← acceptOne fun socket => do
+      let mut state := Tls.Server.start config
+      while state.phase != .waitingClientFinished do
+        let some chunk ← socket.recv? 16384 | throw (IO.userError "missing ClientHello")
+        let output ← IO.ofExcept (Tls.Server.feed state chunk)
+        state := output.state
+        let mut flight := output.wireBytes
+        if state.phase == .waitingClientFinished then
+          if let some (kind, bytes, padding) := record? then
+            let some keys := state.writeKeys? | throw (IO.userError "missing server traffic keys")
+            let (_, wire) ← IO.ofExcept (Tls.Record.«seal» keys kind bytes padding)
+            flight := flight ++ wire
+        unless flight.isEmpty do socket.send flight
+      if record?.isNone then socket.shutdown
+      return socket
+    let error ← try
+        let bootstrap ← Http2.Client.bootstrapTls { address, readSize := 1 }
+          { clientConfig with alpnProtocols := #["http/1.1"] } (some ((← IO.monoMsNow) + 5000))
+        Async.block bootstrap.close
+        pure "succeeded"
+      catch error => pure (toString error)
+    let socket ← Async.block (Async.ofAsyncTask task)
+    if record?.isSome then
+      try Async.block socket.shutdown catch _ => pure ()
+    check (error.contains expected) s!"HTTP/1.1 bootstrap expected {expected}, got {error}"
+
+private def testHttp1Adoption : IO Unit := do
+  let response := "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".toUTF8
+  testHttp1Bootstrap response
+  -- Complete plaintext, two bytes of a header, a maximum-size record ending
+  -- beyond the default 16 KiB receive buffer, then a split KeyUpdate before
+  -- the response. The last case needs the reciprocal update before the alert.
+  for (split, padding, update) in [(response.size + 22, 0, false), (2, 0, false),
+      (16384, 16384 - response.size, false), (2, 0, true)] do
+    withBootstrap "http/1.1" fun bootstrap server => do
+      let client := bootstrap.session
+      let initial ← splitRecord client server .applicationData response split padding update
+      let deadline := (← IO.monoMsNow) + 3000
+      let rejected ← try
+          Async.block (client.ensureNoUnsolicitedApplicationData initial deadline)
+          pure false
+        catch _ => pure true
+      check rejected s!"accepted unsolicited HTTP/1.1 response at split {split}"
+      Async.block bootstrap.close
+      let error ← try
+          discard <| Async.block (server.recvApp (deadlineMs := some deadline))
+          pure "missing alert"
+        catch error => pure (toString error)
+      check (error.contains (toString (Tls.Server.Error.peerAlert 2 10)))
+        s!"peer did not receive fatal unexpected_message at split {split} ({error})"
+      check (!(← server.state.atomically get).peerKeyUpdatePending)
+        "fatal unexpected_message omitted the reciprocal KeyUpdate"
+  withBootstrap "http/1.1" fun bootstrap server => do
+    let ticket ← requireOk (Tls.Handshake.encodeNewSessionTicket 60 0 .empty "ticket".toUTF8)
+    let client := bootstrap.session
+    let initial ← splitRecord client server .handshake ticket.encoded 3 0
+    Async.block (client.ensureNoUnsolicitedApplicationData initial ((← IO.monoMsNow) + 3000))
+    let state ← client.state.atomically get
+    check (state.receivedTickets.size == 1 && state.decoder.buffered.isEmpty)
+      "HTTP/1.1 adoption did not consume a split NewSessionTicket"
+  withBootstrap "http/1.1" fun bootstrap server => do
+    let client := bootstrap.session
+    feedCloseNotify client server
+    let error ← try
+        Async.block (client.ensureNoUnsolicitedApplicationData .empty ((← IO.monoMsNow) + 3000))
+        pure "succeeded"
+      catch error => pure (toString error)
+    check (error == "TLS peer closed before HTTP/1 request")
+      s!"unexpected HTTP/1.1 handoff after close_notify ({error})"
+    -- The authenticated EOF is still cached. A later read must honor its own deadline.
+    let error ← try
+        discard <| Async.block (client.recvApp (deadlineMs := some 0))
+        pure "succeeded"
+      catch error => pure (toString error)
+    check (error == "TLS read timed out" && (← client.state.atomically get).fatalClosed)
+      s!"cached close_notify bypassed the client read deadline ({error})"
+  for truncate in [false, true] do
+    withBootstrap "http/1.1" fun bootstrap server => do
+      let client := bootstrap.session
+      let some initial ← client.feedInbound ⟨#[23, 3]⟩
+        | throw (IO.userError "unexpected peer close")
+      if truncate then Async.block server.socket.shutdown
+      let deadline := (← IO.monoMsNow) + (if truncate then 3000 else 100)
+      let error ← try
+          Async.block (client.ensureNoUnsolicitedApplicationData initial deadline)
+          pure "succeeded"
+        catch error => pure (toString error)
+      let expected := if truncate then toString Tls.Client.Error.unexpectedEOF else "timed out"
+      check (error.contains expected) s!"incomplete record at HTTP/1.1 handoff ({error})"
+
+private def testH2Adoption : IO Unit := do
+  for closed in [false, true] do
+    withBootstrap "h2" fun bootstrap server => do
+      let settings ← IO.ofExcept (Http2.Connection.initialWireBytes
+        (Http2.Connection.initial .server { enableConnectProtocol := true }))
+      let initialInbound ← splitRecord bootstrap.session server .applicationData settings
+        (settings.size + 22) 0
+      let bootstrap := { bootstrap with initialInbound }
+      if closed then
+        feedCloseNotify bootstrap.session server
+        let error ← try
+            let connection ← Http2.Client.Connection.adoptTlsH2 {} bootstrap
+            Async.block (Http2.Client.close connection)
+            pure "succeeded"
+          catch error => pure (toString error)
+        check (error.contains "closed before HTTP/2 adoption")
+          s!"adopted closed TLS peer ({error})"
+        check ((← bootstrap.session.writerStats).peakBytes == 0)
+          "sent HTTP/2 preface after close_notify"
+      else
+        let connection ← Http2.Client.Connection.adoptTlsH2 {} bootstrap
+        try
+          let .ok true ← Async.block connection.peerExtendedConnectEnabled
+            | throw (IO.userError "HTTP/2 adoption lost initial SETTINGS")
+          let deadline := (← IO.monoMsNow) + 3000
+          let some first ← Async.block (server.recvApp (deadlineMs := some deadline))
+            | throw (IO.userError "missing HTTP/2 preface")
+          check (first.extract 0 Http2.connectionPreface.size == Http2.connectionPreface)
+            "SETTINGS acknowledgement overtook the client preface"
+        finally Async.block (Http2.Client.close connection)
 
 /-- Reuse one listener policy across the certificate expiry boundary. Only
 the server's per-connection clock changes. -/
@@ -317,6 +531,28 @@ private def testMissingAlpn (mtls : Http2.Client.TlsConfig) : IO Unit := do
     check (clientError.contains "TLS no_application_protocol")
       s!"unexpected client ALPN rejection {clientError}"
 
+/-- With no ALPN extension, the first server record must be the plaintext
+alert. Even a ServerHello before the alert would start the mTLS flight. -/
+private def testAbsentAlpn (address : Std.Net.SocketAddress) : IO Unit := do
+  let hello ← IO.ofExcept (Tls.Client.start {
+    clientRandom := ← HaclStar.Random.bytes 32
+    x25519Private := ← HaclStar.Random.sampleX25519Private
+    alpnProtocols := #[]
+  })
+  let alert ← IO.ofExcept (Tls.Record.encodePlaintext .alert ⟨#[2, 120]⟩)
+  let socket ← TCP.Socket.Client.mk
+  try
+    Async.block (socket.connect address)
+    Async.block (socket.send hello.wireBytes)
+    let mut wire := ByteArray.empty
+    while wire.size < alert.size do
+      let some raw ← Async.block (socket.recv? 16384)
+        | throw (IO.userError "missing no_application_protocol alert")
+      wire := wire ++ raw
+    check (wire == alert) "managed mTLS server did not reject absent ALPN before ServerHello"
+  finally
+    try Async.block socket.shutdown catch _ => pure ()
+
 /-- A TCP read may contain only part of the encrypted alert. -/
 private partial def expectCertificateRequired (session : Http2.Tls.ClientSession) : Async Unit := do
   let some raw ← session.socket.recv? 16384
@@ -349,6 +585,7 @@ private def testManagedMTLS (serverId clientId : Tls.Identity) (serverTrust clie
       trustAnchorsPEM := some serverTrust
       alpnProtocols := #["http/1.1", "h2"]
       cipherSuites := #[.chacha20Poly1305Sha256, .aes256GcmSha384] }
+    testAbsentAlpn server.localAddress
     -- Generic bootstrap preserves the HTTP/1.1-only offer. The listener
     -- must reject it during negotiation, before asking for client credentials.
     let error ← try
@@ -488,7 +725,11 @@ AytlcANBANJ6PE3GBw5oFtmuVUyeL5OI9Ypj9TrsulHljjBd9gqWCWwqXmqliHHc
 
 def main : IO Unit := do
   testTrustAnchors
+  testBootstrapDeadline
+  testManagedHandshakeDeadline
   testHybridRetry
+  testHttp1Adoption
+  testH2Adoption
   testTruncatedTransport
   testBootstrap clientConfig none
   let mtls := { clientConfig with identity := some (← clientIdentity) }

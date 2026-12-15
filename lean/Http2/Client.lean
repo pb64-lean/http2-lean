@@ -713,8 +713,12 @@ private def verifyTlsPeer (session : Http2.Tls.ClientSession)
   | .ok _ => pure ()
   | .error failure => throw (IO.userError s!"TLS certificate chain: {repr failure}")
 
+/-- `deadlineMs` is an absolute `IO.monoMsNow` deadline shared by TCP connect,
+TLS negotiation, verification and handoff. An HTTP/1.1 peer must wait for
+the first request. HTTP/2 may send SETTINGS immediately after Finished. -/
 def bootstrapTlsAsync (config : Config := {}) (tlsConfig : TlsConfig := {})
-    (cancellation? : Option Std.CancellationToken := none) : Async TlsBootstrap := do
+    (cancellation? : Option Std.CancellationToken := none)
+    (deadlineMs : Option Nat := none) : Async TlsBootstrap := do
   validateConfig config
   if tlsConfig.identity.isSome &&
       (tlsConfig.insecureSkipVerification || !tlsConfig.verifyHostname) then
@@ -733,14 +737,12 @@ def bootstrapTlsAsync (config : Config := {}) (tlsConfig : TlsConfig := {})
         match TLS13.X509.Chain.TrustStore.decodePEM pem with
         | .ok store => pure (some store)
         | .error message => throw (IO.userError s!"TLS trust anchors: {message}")
-  if ← openingCancelled cancellation? then
-    throw (openingCancelledError "TLS connection opening")
+  Http2.Tls.checkHandshake cancellation? deadlineMs "TLS connection opening"
   let socket ← TCP.Socket.Client.mk
   let sessionRef ← IO.mkRef (none : Option Http2.Tls.ClientSession)
   try
-    socket.connect config.address
-    if ← openingCancelled cancellation? then
-      throw (openingCancelledError "TLS connection opening")
+    Http2.Tls.runHandshakeIO (socket.connect config.address) cancellation? deadlineMs
+      "TLS connection opening"
     socket.noDelay
     let peerAuth ← if !authenticate then pure none else
       match trustStore?, verificationName with
@@ -772,15 +774,18 @@ def bootstrapTlsAsync (config : Config := {}) (tlsConfig : TlsConfig := {})
       peerAuth
     }
     let (session, initialInbound) ← Http2.Tls.ClientSession.establishWithLeftover
-      socket clientConfig config.readSize cancellation? config.writerLimits
+      socket clientConfig config.readSize cancellation? config.writerLimits deadlineMs
     sessionRef.set (some session)
-    if ← openingCancelled cancellation? then
-      throw (openingCancelledError "TLS connection opening")
+    Http2.Tls.checkHandshake cancellation? deadlineMs "TLS connection opening"
     if !tlsConfig.verifyHostname then
       if let some trustStore := trustStore? then
         verifyTlsPeer session trustStore
-        if ← openingCancelled cancellation? then
-          throw (openingCancelledError "TLS peer verification")
+    let selected ← session.alpnSelected
+    if selected == some "http/1.1" ||
+        (selected.isNone && tlsConfig.alpnProtocols.contains "http/1.1") then
+      let deadline := deadlineMs.getD ((← IO.monoMsNow) + 10000)
+      session.ensureNoUnsolicitedApplicationData initialInbound deadline cancellation?
+    Http2.Tls.checkHandshake cancellation? deadlineMs "TLS connection opening"
     pure { session, initialInbound }
   catch error =>
     match ← sessionRef.get with
@@ -788,43 +793,50 @@ def bootstrapTlsAsync (config : Config := {}) (tlsConfig : TlsConfig := {})
     | none => shutdownSocket socket
     throw error
 
-def bootstrapTls (config : Config := {}) (tlsConfig : TlsConfig := {}) : IO TlsBootstrap :=
-  Async.block (bootstrapTlsAsync config tlsConfig)
+def bootstrapTls (config : Config := {}) (tlsConfig : TlsConfig := {})
+    (deadlineMs : Option Nat := none) : IO TlsBootstrap :=
+  Async.block (bootstrapTlsAsync config tlsConfig (deadlineMs := deadlineMs))
 
 namespace Connection
 
 def adoptTlsH2 (config : Config) (bootstrap : TlsBootstrap) : IO Client.Connection := do
   unless (← bootstrap.session.alpnSelected) == some "h2" do
     throw (IO.userError "TLS peer did not negotiate the h2 ALPN protocol")
+  if ← bootstrap.session.peerClosed then
+    throw (IO.userError "TLS peer closed before HTTP/2 adoption")
   let wire ← prefaceWire config
   initializeConnection bootstrap.session.socket config wire
     (some bootstrap.session) bootstrap.initialInbound
 
 def adoptTlsH2Async (config : Config) (bootstrap : TlsBootstrap)
-    (cancellation? : Option Std.CancellationToken := none) : Async Client.Connection := do
-  if ← openingCancelled cancellation? then
-    throw (openingCancelledError "HTTP/2 TLS adoption")
+    (cancellation? : Option Std.CancellationToken := none)
+    (deadlineMs : Option Nat := none) : Async Client.Connection := do
+  Http2.Tls.checkHandshake cancellation? deadlineMs "HTTP/2 TLS adoption"
   let connection ← adoptTlsH2 config bootstrap
-  if ← openingCancelled cancellation? then
+  try
+    Http2.Tls.checkHandshake cancellation? deadlineMs "HTTP/2 TLS adoption"
+    pure connection
+  catch error =>
     Client.close connection
-    throw (openingCancelledError "HTTP/2 TLS adoption")
-  pure connection
+    throw error
 
 end Connection
 
 def connectTlsAsync (config : Config := {}) (tlsConfig : TlsConfig := {})
-    (cancellation? : Option Std.CancellationToken := none) : Async Connection := do
+    (cancellation? : Option Std.CancellationToken := none)
+    (deadlineMs : Option Nat := none) : Async Connection := do
   -- Only h2 can be adopted here. Require it before the client certificate
   -- flight even when the caller's general-purpose ALPN list includes fallbacks.
   unless tlsConfig.alpnProtocols.contains "h2" do
     throw (IO.userError "HTTP/2 TLS requires offering the h2 ALPN protocol")
   let bootstrap ← bootstrapTlsAsync config
-    { tlsConfig with alpnProtocols := #["h2"], requireAlpn := true } cancellation?
-  try Connection.adoptTlsH2Async config bootstrap cancellation?
+    { tlsConfig with alpnProtocols := #["h2"], requireAlpn := true } cancellation? deadlineMs
+  try Connection.adoptTlsH2Async config bootstrap cancellation? deadlineMs
   catch error => bootstrap.close; throw error
 
-def connectTls (config : Config := {}) (tlsConfig : TlsConfig := {}) : IO Connection :=
-  Async.block (connectTlsAsync config tlsConfig)
+def connectTls (config : Config := {}) (tlsConfig : TlsConfig := {})
+    (deadlineMs : Option Nat := none) : IO Connection :=
+  Async.block (connectTlsAsync config tlsConfig (deadlineMs := deadlineMs))
 
 private def awaitWaiterOrCancel (connection : Connection) (waiter : AsyncTask Unit)
     (cancellation? : Option Std.CancellationToken) : Async Bool := do

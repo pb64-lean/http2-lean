@@ -1,4 +1,7 @@
-import Http2
+module
+
+import all Http2.Server
+import all Http2.WriterBudget
 
 open Std.Async
 
@@ -196,6 +199,139 @@ def testKeepaliveTimeout : IO Unit := do
     Server.wait server (some 3000)
   expect (← Server.isClosed server) "keepalive server retained work after shutdown"
 
+private partial def drainPeer (socket : TCP.Socket.Client) : Async Unit := do
+  if (← socket.recv? 65536).isSome then drainPeer socket
+
+/-- Queue a second write behind the stalled DATA. Sample both promises
+synchronously when cancelOwnedTunnels signals the owner, before the bounded
+join can start. A dropped signal must not count as an observation. -/
+private def observeAcksBeforeJoin (server : Server.Server) : IO (Task Bool) := do
+  let #[connection] ← Server.activeSnapshot server
+    | throw (IO.userError "expected one stalled connection")
+  let some wire ← connection.wire.get | throw (IO.userError "missing connection writer")
+  let #[⟨_, writeAck, _⟩] ← wire.completions.state.atomically do pure (← get).pending
+    | throw (IO.userError "expected one pending tunnel write")
+  let #[tunnel] ← connection.state.atomically do pure (← get).tunnels
+    | throw (IO.userError "expected one active tunnel")
+  let ping ← requireOk (Ping.frame "shutdown".toUTF8)
+  let bytes ← requireOk (Frame.encode ping)
+  let queuedAck ← requireOk (← wire.enqueueAcknowledged bytes)
+  expect (!(← writeAck.isResolved) && !(← queuedAck.isResolved))
+    "fixture did not stall both writes"
+  BaseIO.mapTask (fun signal => do
+    return signal.isSome && (← writeAck.isResolved) && (← queuedAck.isResolved))
+    tunnel.owner.terminalSignal.result? (sync := true)
+
+/-- A single DATA frame exceeds the TCP send buffer. Keep the peer unread
+until forced teardown has settled the tunnel's ACK and retired the connection.
+The handler also waits on a separate gate to exercise the bounded join. -/
+def testStalledTunnelWrite : IO Unit := do
+  let payload := ByteArray.mk (Array.replicate maxFramePayloadLength 42)
+  let sendGate ← IO.Promise.new
+  let release ← IO.Promise.new
+  let result : IO.Promise (Except Error Unit) ← IO.Promise.new
+  let handler : ExtendedConnect.Handler := fun _ => pure (.accept {
+    run := fun tunnel => do
+      discard <| Async.ofTask sendGate.result?
+      result.resolve (← tunnel.send payload)
+      discard <| Async.ofTask release.result?
+  })
+  let server ← Server.serveExtendedConnect handler {
+    address := Server.loopback 0
+    writerLimits := { maxBytes := 32 * 1024 * 1024 }
+  }
+  let client ← connect server.localAddress
+  try
+    discard <| receiveFrameType client .settings
+    let settings ← requireOk <| Settings.frame #[
+      { id := .maxFrameSize, value := payload.size },
+      { id := .initialWindowSize, value := payload.size }
+    ]
+    let credit ← requireOk <| WindowUpdate.frame 0 payload.size
+    let headers ← requireOk <| ExtendedConnect.encodeRequest {
+      protocol := "websocket", scheme := "http", authority := "localhost", path := "/"
+    }
+    let (block, _) ← requireOk (Hpack.encodeHeaderBlock {} headers)
+    let request : Frame := {
+      header := { length := block.size, frameType := .headers,
+                  flags := FrameFlag.endHeaders, streamId := 1 }
+      payload := block
+    }
+    let ack ← requireOk (Settings.frame #[] true)
+    let frames ← requireOk (Frame.encodeBatch #[settings, ack, credit, request])
+    Async.block (client.send (connectionPreface ++ frames))
+    discard <| receiveFrameType client .headers
+    sendGate.resolve ()
+    let some _ ← Async.block (client.recv? 1) | throw (IO.userError "missing tunnel DATA")
+    let acksSettled ← observeAcksBeforeJoin server
+    Server.shutdown server
+    Server.wait server (some 0)
+    expect (← Server.isClosed server) "stalled writer retained the connection"
+    expect ((← IO.hasFinished acksSettled) && acksSettled.get)
+      "in-flight and queued write acknowledgements must settle before the owner join"
+    expect (← IO.hasFinished result.result?) "server stranded the tunnel write acknowledgement"
+    let some (.error error) := result.result?.get
+      | throw (IO.userError "stalled tunnel write was acknowledged as successful")
+    expectEq error.message "server shutdown" "tunnel write lost its shutdown cause"
+  finally
+    sendGate.resolve ()
+    release.resolve ()
+    Server.shutdown server
+    -- Release any pending native send before discarding the socket.
+    let drain ← Async.toIO (drainPeer client)
+    try
+      Server.wait server (some 0)
+      for _ in [:3000] do
+        if ← IO.hasFinished drain then break
+        IO.sleep 1
+      unless ← IO.hasFinished drain do
+        IO.cancel drain
+        throw (IO.userError "stalled tunnel peer did not reach EOF")
+      Async.block (Async.ofAsyncTask drain)
+    finally
+      retireClient client
+
+/-- Pause the failing transport inside the first ACK's synchronous listener.
+Forced shutdown must settle the rest before signalling the tunnel owner, even
+while the original publisher is still in resolve. -/
+private def testConcurrentWriterFailure : IO Unit := do
+  let server ← Server.bind { address := Server.loopback 0 }
+  let connection ← Server.makeConnection server {} (← TCP.Socket.Client.mk)
+  let owner ← Server.newTunnelOwner
+  connection.state.atomically do
+    modify fun state => { state with tunnels := #[{ streamId := 1, owner, phase := .active }] }
+  let failSend ← IO.Promise.new
+  let wire ← Server.startWire (fun _ => do
+    discard <| Async.ofTask failSend.result?
+    throw (IO.userError "transport failed")) {} connection.stopToken (fun _ => pure ())
+  connection.wire.set (some wire)
+  Server.registerActive server connection
+  let first ← requireOk (← wire.enqueueAcknowledged "first".toUTF8)
+  let queued ← requireOk (← wire.enqueueAcknowledged "queued".toUTF8)
+  let handler ← Async.toIO do discard <| Server.awaitWrite queued
+  owner.task.set (some handler)
+  let sampled : AsyncTask Bool ← IO.mapTask (fun signal => do
+    return signal.isSome && (← first.isResolved) && (← queued.isResolved))
+    owner.terminalSignal.result? (sync := true)
+  let entered ← IO.Promise.new
+  let listener : AsyncTask Unit ← IO.mapTask (fun _ => do
+    entered.resolve ()
+    expect (← Server.waitTaskFinishedWithinIO sampled 3000)
+      "shutdown blocked on a synchronous ACK listener") first.result? (sync := true)
+  failSend.resolve ()
+  discard <| IO.wait entered.result?
+  expect ((← first.isResolved) && !(← queued.isResolved)) "transport failure did not pause"
+  Server.forceStopConnections server
+  let finished ← Async.toIO (Server.finishConnection server connection none)
+  finished.block
+  listener.block
+  expect (← sampled.block) "shutdown signalled the owner before all ACKs were resolved"
+  expect (← IO.hasFinished handler) "owner was still waiting for its ACK after the join"
+  for ack in [first, queued] do
+    let some (.error error) := ack.result?.get
+      | throw (IO.userError "transport failure did not fail the write")
+    expectEq (toString error) "transport failed" "shutdown overwrote the transport error"
+
 def testShutdownStatus : IO Unit := do
   let server <- Server.serveApplications {} { address := Server.loopback 0 }
   expect (← Server.checkAccepting server) "new server was not accepting"
@@ -215,10 +351,12 @@ def run : IO Unit := do
   testOversizedHeaderRejectedBeforePayload
   testMalformedRequestIsStreamScoped
   testKeepaliveTimeout
+  testStalledTunnelWrite
+  testConcurrentWriterFailure
   testShutdownStatus
   IO.println "HTTP/2 server lifecycle tests passed"
 
 end Http2.ServerLifecycleTest
 
-def main : IO Unit :=
+public def main : IO Unit :=
   Http2.ServerLifecycleTest.run

@@ -111,7 +111,7 @@ available when a consumer needs a smaller dependency closure.
 ### TLS 1.3
 
 The cooperative sessions use the sans-I/O engines from `tls13-lean` at
-`54dc3e8`. Client and server `TlsConfig.cipherSuites` enable AES-128-GCM,
+`a7077f00`. Client and server `TlsConfig.cipherSuites` enable AES-128-GCM,
 AES-256-GCM and ChaCha20-Poly1305 by default. The client sends initial
 X25519MLKEM768, X25519 and P-256 key shares and can answer a HelloRetryRequest.
 Both endpoints sample fresh handshake secrets from the OS.
@@ -127,11 +127,27 @@ set `requireAlpn := true` to require selection from the offered protocols.
 Servers can keep using `certificateChain` and an Ed25519 `signingKey`, or
 supply `identity?` to use a validated Ed25519, ECDSA or RSA-PSS identity.
 `clientAuth` enables optional or required client certificates. The managed
-listener negotiates only `h2` and refreshes `clientAuth.now` from the system
-clock for each accepted connection. Both sessions expose
+listener rejects missing or incompatible ALPN with alert 120 before sending
+ServerHello or requesting a client certificate. Its `handshakeTimeoutMs`
+defaults to 10,000 ms and starts before sampling `clientAuth.now` for the
+accepted connection. Both sessions expose
 `verifiedPeerChain?` after the peer's Finished authenticates the handshake.
 Callers constructing the upstream `Tls.Server.Config` directly should wrap
 an Ed25519 seed as `.ed25519 seed`.
+
+TLS handshakes, `sendAcknowledged` and `recvApp` take an optional absolute
+`deadlineMs` in the units of `IO.monoMsNow`. Reuse one deadline across
+operations to share a time budget. Both sessions' `recvApp` calls also
+wake on record-writer failure, including a failed KeyUpdate response.
+
+When HTTP/1.1 is selected or offered as a fallback without ALPN,
+`bootstrapTlsAsync` rejects unsolicited responses and early closure.
+`ClientSession.ensureNoUnsolicitedApplicationData` polls for already-readable
+TCP data at each record boundary and finishes partial records under the
+supplied deadline. It allows control records such as NewSessionTicket.
+Bootstrap gives this check 10 seconds when the caller omits the deadline.
+HTTP/2 adoption retains eager SETTINGS and rejects a peer already known to
+have closed.
 
 Application writes rotate keys at the engine's soft limit, including between
 records of a single write. A peer fatal alert discards queued writes and
@@ -139,11 +155,13 @@ suppresses replies. On a local fatal error, the writer discards any unsent
 queued records and skips the alert because those records already consumed
 sequence numbers. With an empty queue, the writer attempts to send any
 committed reply from the failing read, then the fatal alert. Both share
-one queue reservation and remain subject to the writer limits.
+one queue reservation and remain subject to the writer limits. An owner
+calling `abort` still wakes application senders immediately. A pending local
+alert gets up to 200 ms to drain in `close` or `retireOwned`.
 
 `close_notify` ends only the peer's write direction. Direct socket readers
 should check `peerClosed` after consuming plaintext and call `receiveEOF` on
-TCP EOF to detect truncation. `ServerSession.recvApp` handles both checks.
+TCP EOF to detect truncation. Both sessions' `recvApp` handle these checks.
 
 ### Bounded writers and native retirement
 
@@ -154,10 +172,11 @@ entries. Producers never wait for capacity under a protocol/TLS mutex. Capacity
 exhaustion after protocol state has advanced poisons the connection. If queue
 admission fails after sealing, TLS terminates the session and clears the
 traffic keys. TLS rejects an oversized application write before sealing and
-charges exact ciphertext bytes, including record overhead. Large application
-bodies should use acknowledged small chunks.
+charges exact ciphertext bytes, including record overhead. An oversized
+write or an acknowledgement timeout also terminates the connection. Send
+large application bodies in small acknowledged chunks.
 
-Writer failure or abort discards queued buffers and wakes every caller waiting
+Writer failure or forced abort discards queued buffers and wakes every caller waiting
 for acknowledgement, including the caller whose write is in flight. A successful
 acknowledgement means the socket write completed. Graceful shutdown stops
 admission before draining. `writerStats` reports current and peak charges and
