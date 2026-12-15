@@ -50,11 +50,10 @@ deriving BEq, DecidableEq, Repr
 A size-bounded, UTF-8 certificate PEM bundle containing only X.509 anchors
 which the pinned TLS implementation can parse.
 
-System bundles commonly contain roots using algorithms that the deliberately
-small TLS implementation does not support.  Loading filters those roots and
-re-encodes the usable subset; malformed PEM framing still rejects the entire
-file.  The private constructor prevents downstream TLS configuration from
-accepting unchecked file contents.
+System bundles can contain roots that the TLS parser cannot use. Loading
+filters those roots and re-encodes the usable subset. Malformed PEM framing
+rejects the entire file. The private constructor prevents downstream TLS
+configuration from accepting unchecked file contents.
 -/
 structure Bundle where
   private mk ::
@@ -203,34 +202,17 @@ def validateBundle (bytes : ByteArray) : Except ValidationError String := do
   let text ← match String.fromUTF8? bytes with
     | some text => pure text
     | none => .error .invalidUtf8
-  let blocks ← match TLS13.X509.PEM.decodeBlocks text with
-    | .ok blocks => pure blocks
-    | .error detail => .error (.invalidPem detail)
-  let mut usable := #[]
-  let mut certificateCount := 0
-  let mut firstFailure : Option String := none
-  for block in blocks do
-    if block.label == "CERTIFICATE" then
-      certificateCount := certificateCount + 1
-      if block.der.isEmpty then
-        if firstFailure.isNone then
-          firstFailure := some "PEM CERTIFICATE block has an empty body"
-      else
-        match TLS13.X509.Certificate.decode block.der with
-        | .ok _ => usable := usable.push block.der
-        | .error detail =>
-            if firstFailure.isNone then firstFailure := some detail
-  if certificateCount == 0 then
-    .error (.invalidPem "PEM bundle contains no CERTIFICATE blocks")
-  else if usable.isEmpty then
-    .error (.invalidPem
-      (firstFailure.getD "PEM bundle contains no usable certificate"))
-  else
-    let normalized := String.join (usable.toList.map encodeCertificate)
-    -- Keep this assertion at the exact parser the TLS client uses.
-    match TLS13.X509.Chain.TrustStore.decodePEM normalized with
-    | .ok _ => .ok normalized
-    | .error detail => .error (.invalidPem detail)
+  -- The resilient loader can recover from malformed armor. Keep our stricter
+  -- file boundary, then delegate individual certificate admission to TLS.
+  let blocks ← (TLS13.X509.PEM.decodeBlocks text).mapError ValidationError.invalidPem
+  unless blocks.any (·.label == "CERTIFICATE") do
+    throw (.invalidPem "PEM bundle contains no CERTIFICATE blocks")
+  let (store, _) ← (TLS13.X509.Chain.TrustStore.decodePEMResilient text).mapError
+    ValidationError.invalidPem
+  let normalized := String.join (store.anchors.toList.map fun cert => encodeCertificate cert.encoded)
+  -- Check the normalized result with the exact strict loader used by the client.
+  discard <| (TLS13.X509.Chain.TrustStore.decodePEM normalized).mapError ValidationError.invalidPem
+  return normalized
 
 private partial def readHandleBounded
     (handle : IO.FS.Handle) (limit : Nat)

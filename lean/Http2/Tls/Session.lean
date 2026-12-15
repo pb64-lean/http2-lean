@@ -6,6 +6,7 @@ public import Std.Sync.Mutex
 public import Std.Sync.Channel
 public import Http2.WriterBudget
 public import Http2.CancellationToken
+public import HaclStar.Random
 public import Tls.Client
 public import Tls.Server
 
@@ -22,7 +23,7 @@ decrypted application data).
 
 TLS records must reach the wire in sequence-number order. Sealing (which advances
 the write sequence) happens under the session lock; the resulting record bytes are
-enqueued to a single per-session writer task that performs the actual socket write
+enqueued to a single per-session writer task that awaits the socket write
 with no lock held. Because seal-and-enqueue is atomic under the lock and the writer
 is a single FIFO consumer, wire order equals sequence order — without ever holding
 the lock across a blocking socket write (which would deadlock decrypt against
@@ -34,6 +35,15 @@ open Std
 open Std.Net
 open Std.Async
 
+/-- Fresh per-handshake RSA-PSS salt and blinding. The other signing keys
+use deterministic signatures and need no additional randomness. -/
+def signingEntropy (key : Signing.Key) : IO Signing.Entropy := do
+  match key with
+  | .rsa material => return {
+      nonce := some (← HaclStar.Random.bytes 64)
+      blind := some (← HaclStar.Random.sampleRSABlinding material.n) }
+  | _ => return {}
+
 private def clientErr {α} (result : Except Client.Error α) : IO α :=
   match result with
   | .ok value => pure value
@@ -43,6 +53,36 @@ private def serverErr {α} (result : Except Server.Error α) : IO α :=
   match result with
   | .ok value => pure value
   | .error error => throw (IO.userError s!"TLS server: {error}")
+
+/-- A peer alert suppresses even replies generated earlier in the same read.
+For a local failure the peer needs those replies to reach the alert's epoch. -/
+private inductive FailureReply where
+  | suppress
+  | flush (committed alert : ByteArray)
+
+private def clientReply (failure : Client.Failure) : FailureReply :=
+  match failure.error with
+  | .peerAlert _ _ | .peerClosedDuringHandshake => .suppress
+  | error =>
+    let alert := Client.sealFatalAlert failure.state (error.fatalAlertDescription?.getD 80)
+    .flush failure.wireBytes ((alert.toOption.map (·.wireBytes)).getD .empty)
+
+private def serverReply (failure : Server.Failure) : FailureReply :=
+  match failure.error with
+  | .peerAlert _ _ | .peerClosedDuringHandshake => .suppress
+  | error =>
+    let alert := if error.fatalAlertDescription?.isSome then
+        Server.sealFailureAlert failure.state error
+      else Server.sealFatalAlert failure.state 80
+    .flush failure.wireBytes ((alert.toOption.map (·.wireBytes)).getD .empty)
+
+/-- Stop at the first send failure. A transport error while reporting a TLS
+failure must not obscure the original verification or protocol error. -/
+private def flushFailure (send : ByteArray → Async Unit) (committed alert : ByteArray) : Async Unit := do
+  try
+    unless committed.isEmpty do send committed
+    unless alert.isEmpty do send alert
+  catch _ => pure ()
 
 /-- Adapt an exact `AsyncTask` handle to `Selectable.one`. If another selector
 wins, the completion mapper retains only the inert waiter race. -/
@@ -77,6 +117,8 @@ private inductive HandshakeSendEvent where
   | sent
   | stop
 
+/-- Race each handshake write against the sticky stop token. The owner retires
+the exact task on cancellation even when the peer never reads the flight. -/
 private def sendHandshakeBytes (socket : TCP.Socket.Client) (bytes : ByteArray)
     (stopToken : Option Std.CancellationToken) (side : String) : Async Unit := do
   match stopToken with
@@ -95,19 +137,19 @@ private def sendHandshakeBytes (socket : TCP.Socket.Client) (bytes : ByteArray)
 
 /-! ## Handshake drivers (run once, synchronously, at connection setup). -/
 
-private inductive ClientHandshakeEvent where
+private inductive ReadEvent where
   | received (chunk? : Option ByteArray)
   | stop
 
-private def nextClientHandshakeEvent (socket : TCP.Socket.Client) (readSize : UInt64)
-    (stopToken : Option Std.CancellationToken) : Async ClientHandshakeEvent :=
+private def nextReadEvent (socket : TCP.Socket.Client) (readSize : UInt64)
+    (stopToken : Option Std.CancellationToken) : Async ReadEvent :=
   match stopToken with
-  | none => ClientHandshakeEvent.received <$> socket.recv? readSize
+  | none => ReadEvent.received <$> socket.recv? readSize
   | some token =>
       Selectable.one #[
         Selectable.case (socket.recvSelector readSize) fun chunk? =>
-          pure (ClientHandshakeEvent.received chunk?),
-        Selectable.case token.selector fun _ => pure ClientHandshakeEvent.stop
+          pure (ReadEvent.received chunk?),
+        Selectable.case token.selector fun _ => pure ReadEvent.stop
       ]
 
 /-- Drive a client handshake to completion over `socket`. Sends ClientHello, then
@@ -128,12 +170,17 @@ private partial def clientHandshakeLoop (socket : TCP.Socket.Client) (readSize :
   if state.connected then
     pure (state, leftover)
   else
-    let chunk ← match ← nextClientHandshakeEvent socket readSize stopToken with
+    let chunk ← match ← nextReadEvent socket readSize stopToken with
       | .stop => throw (IO.userError "TLS client handshake cancelled")
       | .received none =>
-          throw (IO.userError "peer closed the connection during the TLS handshake")
+          clientErr (.error .unexpectedEOF)
       | .received (some chunk) => pure chunk
-    let output ← clientErr (Client.feed state chunk)
+    let output ← match Client.feedWithFailure state chunk with
+      | .ok output => pure output
+      | .error failure =>
+        if let .flush committed alert := clientReply failure then
+          flushFailure (fun bytes => sendHandshakeBytes socket bytes stopToken "client") committed alert
+        clientErr (.error failure.error)
     unless output.wireBytes.isEmpty do
       sendHandshakeBytes socket output.wireBytes stopToken "client"
     clientHandshakeLoop socket readSize output.state stopToken
@@ -145,29 +192,6 @@ def clientHandshake (socket : TCP.Socket.Client) (config : Client.Config)
   let hello ← clientErr (Client.start config)
   sendHandshakeBytes socket hello.wireBytes stopToken "client"
   clientHandshakeLoop socket readSize hello.state stopToken ByteArray.empty
-
-private inductive ServerHandshakeEvent where
-  | received (chunk? : Option ByteArray)
-  | stop
-
-/-- A server handshake write that is lifecycle-aware.  The exact send task is
-retained while its completion races the sticky server stop token.  On shutdown
-the handshake owner returns after a bounded retirement attempt instead of being
-held forever by a client that sent ClientHello but never reads the server flight. -/
-private def sendServerHandshakeBytes (socket : TCP.Socket.Client) (bytes : ByteArray)
-    (stopToken : Option Std.CancellationToken) : Async Unit :=
-  sendHandshakeBytes socket bytes stopToken "server"
-
-private def nextServerHandshakeEvent (socket : TCP.Socket.Client) (readSize : UInt64)
-    (stopToken : Option Std.CancellationToken) : Async ServerHandshakeEvent :=
-  match stopToken with
-  | none => ServerHandshakeEvent.received <$> socket.recv? readSize
-  | some token =>
-      Selectable.one #[
-        Selectable.case (socket.recvSelector readSize) fun chunk? =>
-          pure (ServerHandshakeEvent.received chunk?),
-        Selectable.case token.selector fun _ => pure ServerHandshakeEvent.stop
-      ]
 
 /-- Drive a server handshake to completion over `socket` (cooperatively — see
 `clientHandshakeLoop`). Waits for ClientHello, emits the server flight, then
@@ -186,14 +210,19 @@ private partial def serverHandshakeLoop (socket : TCP.Socket.Client) (readSize :
   if state.connected then
     pure (state, leftover)
   else
-    let chunk ← match ← nextServerHandshakeEvent socket readSize stopToken with
+    let chunk ← match ← nextReadEvent socket readSize stopToken with
       | .stop => throw (IO.userError "TLS server handshake cancelled")
       | .received none =>
-          throw (IO.userError "peer closed the connection during the TLS handshake")
+          serverErr (.error .unexpectedEOF)
       | .received (some chunk) => pure chunk
-    let output ← serverErr (Server.feed state chunk)
+    let output ← match Server.feedWithFailure state chunk with
+      | .ok output => pure output
+      | .error failure =>
+        if let .flush committed alert := serverReply failure then
+          flushFailure (fun bytes => sendHandshakeBytes socket bytes stopToken "server") committed alert
+        serverErr (.error failure.error)
     unless output.wireBytes.isEmpty do
-      sendServerHandshakeBytes socket output.wireBytes stopToken
+      sendHandshakeBytes socket output.wireBytes stopToken "server"
     serverHandshakeLoop socket readSize output.state stopToken
       (leftover.append output.plaintext)
 
@@ -210,9 +239,14 @@ private structure RecordAckWaiter where
 
 private structure RecordAckState where
   enqueued : Nat := 0
+  /-- Last batch granted permission to start, including an in-flight send. -/
+  submitted : Nat := 0
   completed : Nat := 0
+  activeSend? : Option (AsyncTask Unit) := none
   failure : Option IO.Error := none
   waiters : Array RecordAckWaiter := #[]
+  /-- A terminal batch can only be admitted when it is next to submit. -/
+  alertOffset? : Option Nat := none
 
 private structure RecordWriter where
   task : AsyncTask Unit
@@ -239,13 +273,10 @@ structure ServerSession where
   reaches the socket before retirement, subject to the bounded drain deadline. -/
   private writer : RecordWriter
 
-/-- The single writer loop: drains sealed record bytes and writes them to the
-socket in FIFO order, awaiting each send *cooperatively* (never parking a worker
-thread — a blocking `.block` here would exhaust the pool when many TLS
-connections write at once, deadlocking readers). -/
 private def completeRecordWrite (acknowledgements : Std.Mutex RecordAckState) : IO Unit := do
   let ready ← acknowledgements.atomically do
     let state ← get
+    if state.failure.isSome then return #[]
     let completed := state.completed + 1
     let mut ready := #[]
     let mut pending := #[]
@@ -254,17 +285,18 @@ private def completeRecordWrite (acknowledgements : Std.Mutex RecordAckState) : 
         ready := ready.push waiter.promise
       else
         pending := pending.push waiter
-    set { state with completed := completed, waiters := pending }
+    set { state with completed, activeSend? := none, waiters := pending }
     pure ready
   for promise in ready do
     promise.resolve (.ok ())
 
 private def failRecordWrites (acknowledgements : Std.Mutex RecordAckState)
     (error : IO.Error) : IO Unit := do
-  let waiters ← acknowledgements.atomically do
+  let (waiters, activeSend?) ← acknowledgements.atomically do
     let state ← get
-    set { state with failure := some error, waiters := #[] }
-    pure state.waiters
+    set { state with failure := some error, waiters := #[], activeSend? := none }
+    pure (state.waiters, state.activeSend?)
+  if let some task := activeSend? then IO.cancel task
   for waiter in waiters do
     waiter.promise.resolve (.error error)
 
@@ -274,6 +306,32 @@ private def discardRecordQueue (outbound : Std.CloseableChannel ByteArray)
     let some bytes ← outbound.tryRecv | break
     budget.release bytes.size
 
+/-- Claim the batch under the lock, then start the transport outside it.
+An abort either takes the registered task or wins the race to registration.
+In both cases the writer still owns the charge until the send completes. -/
+private def submitRecord (acks : Std.Mutex RecordAckState) (write : ByteArray → Async Unit)
+    (bytes : ByteArray) : IO (Option (AsyncTask Unit × Option ByteArray)) := do
+  let permission ← acks.atomically do
+    let state ← get
+    if state.failure.isSome then return none
+    -- Both parts of a terminal batch share one sequence and acknowledgement.
+    set { state with submitted := state.completed + 1, alertOffset? := none }
+    return some state.alertOffset?
+  let some offset? := permission | return none
+  let (first, alert?) := match offset? with
+    | some offset => (bytes.extract 0 offset, some (bytes.extract offset bytes.size))
+    | none => (bytes, none)
+  let task ← Async.toIO (write first)
+  let registered ← acks.atomically do
+    let state ← get
+    if state.failure.isSome then return false
+    set { state with activeSend? := some task }
+    return true
+  unless registered do IO.cancel task
+  return some (task, alert?)
+
+/-- Drain the FIFO cooperatively. A terminal alert in the same budget
+reservation as a committed reply has its own write, conditional on success. -/
 private partial def writerLoop (write : ByteArray → Async Unit)
     (outbound : Std.CloseableChannel ByteArray) (failure : IO.Ref (Option IO.Error))
     (failureToken : Std.CancellationToken)
@@ -281,7 +339,14 @@ private partial def writerLoop (write : ByteArray → Async Unit)
   match ← await (← outbound.recv) with
   | none => pure ()
   | some bytes =>
-      let outcome ← try write bytes; pure (Except.ok ())
+      let some (task, alert?) ← submitRecord acknowledgements write bytes
+        | budget.release bytes.size
+      let outcome ← try
+          Async.ofAsyncTask task
+          if let some alert := alert? then
+            if let some (sent, _) ← submitRecord acknowledgements write alert then
+              Async.ofAsyncTask sent
+          pure (Except.ok ())
         catch error => pure (Except.error error)
       budget.release bytes.size
       match outcome with
@@ -319,7 +384,7 @@ private def startWriter (socket : TCP.Socket.Client)
   startWriterWith socket.send outbound limits
 
 private def enqueueRecord (writer : RecordWriter) (outbound : Std.CloseableChannel ByteArray)
-    (bytes : ByteArray) : IO Nat := do
+    (bytes : ByteArray) (alertOffset? : Option Nat := none) : IO Nat := do
   unless ← writer.budget.reserve bytes.size do
     let error := IO.userError "TLS writer queue capacity exceeded or writer closed"
     writer.budget.close
@@ -336,7 +401,7 @@ private def enqueueRecord (writer : RecordWriter) (outbound : Std.CloseableChann
     | some error => pure (.error error)
     | none =>
         let sequence := state.enqueued + 1
-        set { state with enqueued := sequence }
+        set { state with enqueued := sequence, alertOffset? }
         pure (.ok sequence)
   let sequence ← match sequence? with
     | .ok sequence => pure sequence
@@ -351,6 +416,17 @@ private def enqueueRecord (writer : RecordWriter) (outbound : Std.CloseableChann
     let error := (← writer.failure.get).getD
       (IO.userError "TLS record writer is closed")
     failRecordWrites writer.acknowledgements error
+    throw error
+
+/-- The caller has already committed the TLS state that sealed these bytes.
+An admission failure makes that state unusable, even after a key change. -/
+private def enqueueOrTerminate {σ : Type} (writer : RecordWriter)
+    (outbound : Std.CloseableChannel ByteArray) (bytes : ByteArray)
+    (terminate : σ → σ) : Std.AtomicT σ IO Nat := do
+  try
+    enqueueRecord writer outbound bytes
+  catch error =>
+    modify terminate
     throw error
 
 private def awaitRecordWrite (writer : RecordWriter) (sequence : Nat) : Async Unit := do
@@ -377,12 +453,52 @@ private def awaitRecordWrite (writer : RecordWriter) (sequence : Nat) : Async Un
 private def recordWriterStoppedError : IO.Error :=
   IO.userError "TLS record writer was stopped"
 
-/-- Bound the temporary ciphertext allocation too. The pinned TLS profile uses
-un-padded 16KiB records: five header, one inner type and sixteen AEAD tag bytes.
-The exact sealed size is independently charged by `enqueueRecord`. -/
-private def checkApplicationSize (writer : RecordWriter) (size : Nat) : IO Unit := do
-  if size + ((size + 16383) / 16384) * 22 > writer.budget.limits.maxBytes then
-    throw (IO.userError "TLS application write exceeds writer byte bound")
+/-- Reject oversized batches before sealing any record. Predict rotation with
+the engine's own sequence predicate, including a possible mid-write update.
+The writer independently charges the exact resulting ciphertext. -/
+private def checkApplicationSize (writer : RecordWriter) (size : Nat)
+    (keys? : Option Record.TrafficKeys) : IO Unit := do
+  let records := (size + Record.maxPlaintextLength - 1) / Record.maxPlaintextLength
+  let overhead := Record.headerLength + 1 + Record.aeadTagLength
+  let limit := writer.budget.limits.maxBytes
+  let tooLarge := IO.userError "TLS application write exceeds writer byte bound"
+  let mut total := size + records * overhead
+  if total > limit then throw tooLarge
+  let some keys := keys? | return
+  -- A KeyUpdate is an unpadded record with a four-byte handshake header
+  -- and a one-byte body. Skip the dry run when even one per record fits.
+  let updateSize := overhead + 5
+  if total + records * updateSize ≤ limit then return
+  let mut seq := keys.seq
+  for _ in [:records] do
+    if ({ keys with seq }).shouldRekey then
+      total := total + updateSize
+      if total > limit then throw tooLarge
+      seq := 0
+    seq := seq + 1
+
+/-- One admission and one acknowledgement per application write. Rotation
+can fall between any two records, even within a single caller's buffer. -/
+private def enqueueApplication {σ : Type} (mutex : Std.Mutex σ)
+    (writer : RecordWriter) (outbound : Std.CloseableChannel ByteArray)
+    (bytes : ByteArray) (terminate : σ → σ) (writeKeys? : σ → Option Record.TrafficKeys)
+    (rotate : σ → IO (σ × ByteArray))
+    (protect : σ → ByteArray → IO (σ × ByteArray)) : IO Nat := do
+  mutex.atomically do
+    let mut state ← get
+    checkApplicationSize writer bytes.size (writeKeys? state)
+    let mut wire := ByteArray.empty
+    for offset in [0:bytes.size:Record.maxPlaintextLength] do
+      if (writeKeys? state).any (·.shouldRekey) then
+        let (next, update) ← rotate state
+        wire := wire ++ update
+        state := next
+      let chunk := bytes.extract offset (offset + Record.maxPlaintextLength)
+      let (next, record) ← protect state chunk
+      wire := wire ++ record
+      state := next
+    set state
+    enqueueOrTerminate writer outbound wire terminate
 
 /-- Stop admission, wake every acknowledged sender, and request cancellation of
 the exact writer task.  This is deliberately synchronous so a transport abort
@@ -398,6 +514,30 @@ private def abortRecordWriter (writer : RecordWriter)
   discard <| Http2.CancellationToken.cancel writer.failureToken
     (reason := Std.CancellationReason.shutdown)
   IO.cancel writer.task
+
+private def finishFailure (writer : RecordWriter) (outbound : Std.CloseableChannel ByteArray)
+    (reply : Unit → FailureReply) : IO Unit := do
+  -- Fence submission in the same critical section as the backlog check.
+  -- Discarding any sealed batch leaves a sequence gap, so in that case
+  -- neither seal an alert nor send the failing read's committed prefix.
+  let abort ← writer.acknowledgements.atomically do
+    let state ← get
+    if state.failure.isSome then return true
+    if state.enqueued == state.submitted then return false
+    set { state with failure := some recordWriterStoppedError }
+    return true
+  if abort then return ← abortRecordWriter writer outbound
+  match reply () with
+  | .suppress => abortRecordWriter writer outbound
+  | .flush committed alert =>
+    -- One reservation also works with maxItems = 1. Never evict a committed
+    -- prefix by trying to reserve a second item for its alert.
+    let split := if committed.isEmpty || alert.isEmpty then none else some committed.size
+    unless committed.isEmpty && alert.isEmpty do
+      try discard <| enqueueRecord writer outbound (committed ++ alert) split
+      catch _ => pure ()  -- Preserve the TLS error if the writer is unavailable.
+    writer.budget.close
+    discard <| outbound.close.toBaseIO
 
 private def waitTaskWithin (task : AsyncTask α) (timeoutMs : Nat) : Async Bool := do
   let mut finished ← IO.hasFinished task
@@ -493,9 +633,31 @@ def alpnSelected (session : ClientSession) : IO (Option String) :=
   session.state.atomically do pure (← get).alpnSelected
 
 /-- The peer's certificate chain (leaf first), as strict-parsed during the
-handshake. Used by post-handshake chain/hostname verification policy. -/
+handshake. Used for explicit chain-only verification. -/
 def peerCertificates (session : ClientSession) : IO (Array TLS13.X509.Certificate) :=
   session.state.atomically do pure (← get).peerCertificates
+
+/-- The peer path authenticated by the engine after verifying Finished.
+Absent when the handshake did not authenticate a certificate chain. -/
+def verifiedPeerChain? (session : ClientSession) : IO (Option TLS13.X509.Chain.VerifiedChain) :=
+  session.state.atomically do pure (← get).verifiedPeerChain?
+
+/-- Check before reading again when the last plaintext and close_notify
+may have arrived together. -/
+def peerClosed (session : ClientSession) : IO Bool :=
+  session.state.atomically do pure (← get).peerClosed
+
+/-- Validate transport EOF. A truncated session cannot be resumed or written. -/
+def receiveEOF (session : ClientSession) : IO Unit :=
+  session.state.atomically do
+    let state ← get
+    match Client.receiveEOF state with
+    | .ok () => pure ()
+    | .error error =>
+      unless state.fatalClosed do
+        set state.terminate
+        abortRecordWriter session.writer session.outbound
+      clientErr (.error error)
 
 /-- Resolves exactly when the client record writer's socket send fails. -/
 def writerFailureSelector (session : ClientSession) : Std.Async.Selector Unit :=
@@ -508,44 +670,45 @@ def writerFailure? (session : ClientSession) : IO (Option IO.Error) :=
 def writerStats (session : ClientSession) : BaseIO Http2.WriterStats :=
   session.writer.budget.snapshot
 
-/-- Seal application bytes and enqueue the record for the writer task. Sealing
-(sequence advance) is atomic under the lock; the socket write is lock-free. -/
+private def enqueue (session : ClientSession) (bytes : ByteArray) : IO Nat :=
+  enqueueApplication session.state session.writer session.outbound bytes
+    Client.State.terminate (·.writeKeys?)
+    (fun state => do
+      let out ← clientErr (Client.requestKeyUpdate state false)
+      pure (out.state, out.wireBytes))
+    (fun state chunk => do
+      let out ← clientErr (Client.sealApplication state chunk)
+      pure (out.state, out.wireBytes))
+
+/-- Seal and enqueue all records in sequence order under the session lock. -/
 def send (session : ClientSession) (bytes : ByteArray) : IO Unit := do
-  if bytes.isEmpty then return
-  checkApplicationSize session.writer bytes.size
-  session.state.atomically do
-    let state ← get
-    let output ← clientErr (Client.sealApplication state bytes)
-    set output.state
-    discard <| enqueueRecord session.writer session.outbound output.wireBytes
+  unless bytes.isEmpty do discard <| session.enqueue bytes
 
-/-- Seal application bytes and wait until the exact resulting TLS record has
-completed its socket write. Writer failure is reported by throwing its IO
-error. This is the completion-aware counterpart of `send`. -/
+/-- Wait for the socket write of the entire batch, including any KeyUpdate. -/
 def sendAcknowledged (session : ClientSession) (bytes : ByteArray) : Async Unit := do
-  if bytes.isEmpty then return
-  checkApplicationSize session.writer bytes.size
-  let sequence ← session.state.atomically do
-    let state ← get
-    let output ← clientErr (Client.sealApplication state bytes)
-    set output.state
-    enqueueRecord session.writer session.outbound output.wireBytes
-  awaitRecordWrite session.writer sequence
+  unless bytes.isEmpty do
+    let sequence ← session.enqueue bytes
+    awaitRecordWrite session.writer sequence
 
-/-- Feed one raw transport chunk. Enqueues any TLS reply (KeyUpdate response,
-close_notify) and returns decrypted application bytes; `none` marks an
-authenticated close_notify (EOF). -/
-def feedInbound (session : ClientSession) (chunk : ByteArray) : IO (Option ByteArray) := do
+/-- Process transport bytes and enqueue any reply. Return the last plaintext
+before reporting authenticated EOF, even if both arrived in the same chunk. -/
+def feedInbound (session : ClientSession) (chunk : ByteArray) : IO (Option ByteArray) :=
   session.state.atomically do
     let state ← get
-    let output ← clientErr (Client.feed state chunk)
-    set output.state
-    unless output.wireBytes.isEmpty do
-      discard <| enqueueRecord session.writer session.outbound output.wireBytes
-    if output.state.closed && output.plaintext.isEmpty then
-      pure none
-    else
-      pure (some output.plaintext)
+    match Client.feedWithFailure state chunk with
+    | .error failure =>
+      unless state.fatalClosed do
+        set failure.state.terminate
+        finishFailure session.writer session.outbound (fun () => clientReply failure)
+      clientErr (.error failure.error)
+    | .ok output =>
+      set output.state
+      unless output.wireBytes.isEmpty do
+        discard <| enqueueOrTerminate session.writer session.outbound output.wireBytes Client.State.terminate
+      if output.state.peerClosed && output.plaintext.isEmpty then
+        pure none
+      else
+        pure (some output.plaintext)
 
 /-- Enqueue a close_notify (best effort). -/
 def closeNotify (session : ClientSession) : IO Unit := do
@@ -554,7 +717,8 @@ def closeNotify (session : ClientSession) : IO Unit := do
     match Client.closeNotify state with
     | .ok output =>
         set output.state
-        discard <| enqueueRecord session.writer session.outbound output.wireBytes
+        unless output.wireBytes.isEmpty do
+          discard <| enqueueOrTerminate session.writer session.outbound output.wireBytes Client.State.terminate
     | .error _ => pure ()
 
 /-- Promptly stop the session writer and wake any callers waiting for exact
@@ -625,6 +789,28 @@ def alpnSelected (session : ServerSession) : IO (Option String) :=
 def peerServerName (session : ServerSession) : IO (Option String) :=
   session.state.atomically do pure (← get).peerServerName
 
+/-- The peer path authenticated by the engine after verifying Finished.
+Absent when the handshake did not authenticate a certificate chain. -/
+def verifiedPeerChain? (session : ServerSession) : IO (Option TLS13.X509.Chain.VerifiedChain) :=
+  session.state.atomically do pure (← get).verifiedPeerChain?
+
+/-- Check before reading again when the last plaintext and close_notify
+may have arrived together. -/
+def peerClosed (session : ServerSession) : IO Bool :=
+  session.state.atomically do pure (← get).peerClosed
+
+/-- Validate transport EOF. A truncated session cannot be resumed or written. -/
+def receiveEOF (session : ServerSession) : IO Unit :=
+  session.state.atomically do
+    let state ← get
+    match Server.receiveEOF state with
+    | .ok () => pure ()
+    | .error error =>
+      unless state.fatalClosed do
+        set state.terminate
+        abortRecordWriter session.writer session.outbound
+      serverErr (.error error)
+
 /-- Resolves exactly when the record writer's socket send fails. -/
 def writerFailureSelector (session : ServerSession) : Std.Async.Selector Unit :=
   session.writer.failureToken.selector
@@ -636,56 +822,59 @@ def writerFailure? (session : ServerSession) : IO (Option IO.Error) :=
 def writerStats (session : ServerSession) : BaseIO Http2.WriterStats :=
   session.writer.budget.snapshot
 
+private def enqueue (session : ServerSession) (bytes : ByteArray) : IO Nat :=
+  enqueueApplication session.state session.writer session.outbound bytes
+    Server.State.terminate (·.writeKeys?)
+    (fun state => do
+      let out ← serverErr (Server.requestKeyUpdate state false)
+      pure (out.state, out.wireBytes))
+    (fun state chunk => do
+      let out ← serverErr (Server.sealApplication state chunk)
+      pure (out.state, out.wireBytes))
+
+/-- Seal and enqueue all records in sequence order under the session lock. -/
 def send (session : ServerSession) (bytes : ByteArray) : IO Unit := do
-  if bytes.isEmpty then return
-  checkApplicationSize session.writer bytes.size
-  session.state.atomically do
-    let state ← get
-    let output ← serverErr (Server.sealApplication state bytes)
-    set output.state
-    discard <| enqueueRecord session.writer session.outbound output.wireBytes
+  unless bytes.isEmpty do discard <| session.enqueue bytes
 
-/-- Seal application bytes and wait for the exact TLS record socket write. -/
+/-- Wait for the socket write of the entire batch, including any KeyUpdate. -/
 def sendAcknowledged (session : ServerSession) (bytes : ByteArray) : Async Unit := do
-  if bytes.isEmpty then return
-  checkApplicationSize session.writer bytes.size
-  let sequence ← session.state.atomically do
-    let state ← get
-    let output ← serverErr (Server.sealApplication state bytes)
-    set output.state
-    enqueueRecord session.writer session.outbound output.wireBytes
-  awaitRecordWrite session.writer sequence
+  unless bytes.isEmpty do
+    let sequence ← session.enqueue bytes
+    awaitRecordWrite session.writer sequence
 
-/-- Feed one raw transport chunk. Enqueues any TLS reply and returns decrypted
-application bytes; `none` marks an authenticated close (EOF). -/
-def feedInbound (session : ServerSession) (chunk : ByteArray) : IO (Option ByteArray) := do
+/-- Process transport bytes and enqueue any reply. Return the last plaintext
+before reporting authenticated EOF, even if both arrived in the same chunk. -/
+def feedInbound (session : ServerSession) (chunk : ByteArray) : IO (Option ByteArray) :=
   session.state.atomically do
     let state ← get
-    let output ← serverErr (Server.feed state chunk)
-    set output.state
-    unless output.wireBytes.isEmpty do
-      discard <| enqueueRecord session.writer session.outbound output.wireBytes
-    if output.state.closed && output.plaintext.isEmpty then
-      pure none
-    else
-      pure (some output.plaintext)
+    match Server.feedWithFailure state chunk with
+    | .error failure =>
+      unless state.fatalClosed do
+        set failure.state.terminate
+        finishFailure session.writer session.outbound (fun () => serverReply failure)
+      serverErr (.error failure.error)
+    | .ok output =>
+      set output.state
+      unless output.wireBytes.isEmpty do
+        discard <| enqueueOrTerminate session.writer session.outbound output.wireBytes Server.State.terminate
+      if output.state.peerClosed && output.plaintext.isEmpty then
+        pure none
+      else
+        pure (some output.plaintext)
 
-/-- Receive and decrypt one non-empty application chunk (on-demand, no eager pump).
-Loops over control-only records; `none` at EOF. Used by the HTTP/1.1 `Transport`. -/
+/-- Receive one non-empty application chunk on demand, skipping control
+records. Return none on authenticated close or explicit cancellation only. -/
 partial def recvApp (session : ServerSession) (readSize : UInt64 := 16384)
     (stopToken : Option Std.CancellationToken := none) : Async (Option ByteArray) := do
-  let raw? ← try
-      match stopToken with
-      | none => session.socket.recv? readSize
-      | some token =>
-          Selectable.one #[
-            Selectable.case (session.socket.recvSelector readSize) pure,
-            Selectable.case token.selector fun _ => pure none
-          ]
-    catch _ => pure none
-  match raw? with
-  | none => pure none
-  | some raw =>
+  if ← session.peerClosed then
+    session.receiveEOF
+    return none
+  match ← nextReadEvent session.socket readSize stopToken with
+  | .stop => pure none
+  | .received none =>
+      session.receiveEOF
+      pure none
+  | .received (some raw) =>
       match ← session.feedInbound raw with
       | none => pure none
       | some plaintext =>
@@ -697,7 +886,8 @@ def closeNotify (session : ServerSession) : IO Unit := do
     match Server.closeNotify state with
     | .ok output =>
         set output.state
-        discard <| enqueueRecord session.writer session.outbound output.wireBytes
+        unless output.wireBytes.isEmpty do
+          discard <| enqueueOrTerminate session.writer session.outbound output.wireBytes Server.State.terminate
     | .error _ => pure ()
 
 /-- Promptly stop the session writer and wake acknowledged senders. -/

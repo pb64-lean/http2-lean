@@ -3,6 +3,23 @@ load("@rules_lean//lean:defs.bzl", "lean_test")
 package(default_visibility = ["//visibility:private"])
 
 lean_test(
+    name = "tls_handshake_test",
+    size = "small",
+    srcs = ["TlsHandshakeTest.lean"],
+    deps = [
+        "//lean:http2",
+        "//lean:trust_anchors",
+    ],
+)
+
+lean_test(
+    name = "tls_session_test",
+    size = "small",
+    srcs = ["TlsSessionTest.lean"],
+    deps = ["//lean:tls_session"],
+)
+
+lean_test(
     name = "writer_lifecycle_test",
     size = "small",
     srcs = ["WriterLifecycleTest.lean"],

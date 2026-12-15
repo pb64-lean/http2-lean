@@ -16,7 +16,7 @@ package «http2-lean» where
 
 require «tls13-lean» from git
   "https://github.com/pb64-lean/tls13-lean.git" @
-  "0afdbe38f53e5ad3c8906aaf59eb9ff47e1337c0"
+  "54dc3e80ea8b26ccafc7cfdb2f4f293f95299c55"
 
 @[default_target]
 lean_lib «Http2» where

@@ -49,14 +49,21 @@ structure Applications where
   /-- RFC 8441 requests are admitted only when this handler is present. -/
   extendedConnect : Option ExtendedConnect.Handler := none
 
-/-- Static TLS identity and ALPN policy. Per-connection randomness is generated
-when a client is accepted. -/
+/-- Static TLS identity and negotiation policy. Per-connection randomness is
+generated when a client is accepted. -/
 structure TlsConfig where
-  /-- DER certificates, leaf first. -/
-  certificateChain : Array ByteArray
-  /-- Ed25519 private scalar matching the leaf certificate. -/
-  signingKey : ByteArray
+  /-- DER certificates, leaf first, when no typed identity is supplied. -/
+  certificateChain : Array ByteArray := #[]
+  /-- Ed25519 seed matching the leaf certificate when using `certificateChain`. -/
+  signingKey : ByteArray := .empty
+  /-- Must include `h2`. The managed listener negotiates only `h2`. -/
   alpnProtocols : List String := ["h2"]
+  /-- A validated Ed25519, ECDSA or RSA-PSS identity overrides both legacy fields. -/
+  identity? : Option _root_.Tls.Identity := none
+  /-- Request and verify client certificates. The listener refreshes the policy's
+  `now` from the system clock for each accepted connection. -/
+  clientAuth : Option _root_.Tls.Server.ClientAuthPolicy := none
+  cipherSuites : List _root_.Tls.CipherSuite := _root_.Tls.CipherSuite.all
 
 /-- The terminal reason retained for a managed connection. -/
 inductive CloseCause where
@@ -1303,7 +1310,9 @@ private inductive TlsConnectionEvent where
   | stop
 
 private def nextTlsEvent (connection : ActiveConnection)
-    (session : Http2.Tls.ServerSession) (readSize : UInt64) : Async TlsConnectionEvent :=
+    (session : Http2.Tls.ServerSession) (readSize : UInt64) : Async TlsConnectionEvent := do
+  -- A close_notify can share a read with Finished or the last application data.
+  if ← session.peerClosed then return .received none
   Selectable.one #[
     Selectable.case (session.socket.recvSelector readSize) fun bytes => pure (.received bytes),
     Selectable.case session.writerFailureSelector fun _ => pure .writerFailed,
@@ -1319,7 +1328,9 @@ private partial def serveTlsLoop (context : ConnectionContext)
       let message := (← session.writerFailure?).map toString |>.getD
         "TLS record writer stopped"
       reportCloseCause connection.closeCause (.transportError message)
-  | .received none => reportCloseCause connection.closeCause .peerClosed
+  | .received none =>
+      session.receiveEOF
+      reportCloseCause connection.closeCause .peerClosed
   | .received (some raw) =>
       match <- session.feedInbound raw with
       | none => reportCloseCause connection.closeCause .peerClosed
@@ -1343,14 +1354,28 @@ private def waitUntilPublished (gate : IO.Promise Unit) : Async Unit := do
   | some () => pure ()
   | none => throw (IO.userError "connection ownership gate was dropped")
 
-private def freshTlsConfig (config : TlsConfig) : IO (_root_.Tls.Server.Config) := do
-  let entropy <- IO.getRandomBytes 64
+private def freshTlsConfig (config : TlsConfig)
+    (clock : IO Int := do return (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.toInt) :
+    IO (_root_.Tls.Server.Config) := do
+  let (certificateChain, signingKey) := match config.identity? with
+    | some identity => (identity.certificateChain, identity.signingKey)
+    | none => (config.certificateChain, _root_.Tls.Signing.Key.ed25519 config.signingKey)
+  -- The x86 AES, PCLMUL, SSE4.1 and SSSE3 flags are a cipher preference
+  -- hint. The native library selects the actual backend independently.
+  let features ← HaclStar.AesGcm.hardwareFeatures
   pure {
-    serverRandom := entropy.extract 0 32
-    x25519Private := entropy.extract 32 64
-    certificateChain := config.certificateChain
-    signingKey := config.signingKey
-    alpnProtocols := config.alpnProtocols
+    serverRandom := ← HaclStar.Random.bytes 32
+    x25519Private := ← HaclStar.Random.sampleX25519Private
+    p256Private := some (← HaclStar.Random.sampleScalar .p256)
+    mlkemEntropy := some (← HaclStar.Random.sampleMLKEMCoins)
+    certificateChain
+    signingKey
+    signingEntropy := ← Http2.Tls.signingEntropy signingKey
+    alpnProtocols := ["h2"]
+    clientAuth := ← config.clientAuth.mapM fun policy => do
+      pure { policy with now := ← clock }
+    cipherSuites := config.cipherSuites
+    hasAesGcmHardware := features &&& 0x0f == 0x0f
   }
 
 private def tunnelFailureFor (cause : CloseCause) : Error :=
@@ -1431,9 +1456,9 @@ private def serveTlsConnection (server : Server) (applications : Applications)
       let (session, leftover) <- Http2.Tls.ServerSession.establishWithLeftover
         connection.client config server.config.readSize (stopToken := some connection.stopToken)
         (writerLimits := server.config.writerLimits)
+      connection.tlsSession.set (some session)
       unless (← session.alpnSelected) == some "h2" do
         throw (IO.userError "TLS peer did not negotiate the h2 ALPN protocol")
-      connection.tlsSession.set (some session)
       let wire <- startWire (fun bytes => session.sendAcknowledged bytes)
           server.config.writerLimits connection.stopToken fun error => do
         reportCloseCause connection.closeCause (.transportError (toString error))
@@ -1548,6 +1573,13 @@ def serveTlsApplications (applications : Applications) (tlsConfig : TlsConfig)
     (config : Config := {}) : IO Server := do
   unless tlsConfig.alpnProtocols.contains "h2" do
     throw (IO.userError "TLS server ALPN policy must include h2")
+  match tlsConfig.identity? with
+  | some identity =>
+      unless identity.purpose == .serverAuth do
+        throw (IO.userError "TLS server identity has the wrong certificate purpose")
+  | none =>
+      if tlsConfig.certificateChain.isEmpty || tlsConfig.signingKey.isEmpty then
+        throw (IO.userError "TLS server requires an identity or an Ed25519 certificate chain and key")
   let server <- bind config
   startServer server (acceptTlsLoop server applications tlsConfig)
 
@@ -1655,6 +1687,10 @@ def activeConnectionCount (server : Server) : IO Nat :=
   return (← activeSnapshot server).size
 
 namespace TestSupport
+
+/-- Prepare a managed handshake with a fixed client certificate verification time. -/
+def freshTlsConfigAt (config : TlsConfig) (now : Int) : IO (_root_.Tls.Server.Config) :=
+  freshTlsConfig config (pure now)
 
 /-- Number of per-stream tunnel owners retained by active connections. -/
 def managedTunnelCount (server : Server) : IO Nat := do

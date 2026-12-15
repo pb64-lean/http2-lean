@@ -36,6 +36,8 @@ structure Config where
   deriving Inhabited
 
 structure TlsConfig where
+  /-- DNS routing name for SNI. IP literals and invalid DNS names are omitted
+  from ClientHello without changing the certificate verification name. -/
   serverName : Option String := none
   /-- Coherent client credential snapshot for optional mutual TLS. -/
   identity : Option _root_.Tls.Identity := none
@@ -43,7 +45,8 @@ structure TlsConfig where
   /-- PEM trust anchors used for certificate-chain validation. Required unless
   `insecureSkipVerification` is explicitly enabled. -/
   trustAnchorsPEM : Option String := none
-  /-- Verify the peer certificate identity after chain validation. -/
+  /-- Verify a DNS or IP subjectAltName before sending the client flight.
+  A common name alone does not authenticate a host. -/
   verifyHostname : Bool := true
   /-- Certificate identity independent of SNI. When absent, `serverName` is
   used; one of the two is required while hostname verification is enabled. -/
@@ -51,6 +54,10 @@ structure TlsConfig where
   /-- Disable certificate-chain and hostname verification. This is intended
   only for explicitly insecure development connections. -/
   insecureSkipVerification : Bool := false
+  /-- Require an offered ALPN selection before disclosing client credentials.
+  `connectTlsAsync` always requires "h2". -/
+  requireAlpn : Bool := false
+  cipherSuites : Array _root_.Tls.CipherSuite := _root_.Tls.CipherSuite.all.toArray
 
 /-- A verified TLS transport before an application protocol consumes it. -/
 structure TlsBootstrap where
@@ -456,6 +463,8 @@ private def nextReaderEvent (connection : Connection) : Async ReaderEvent := do
   match connection.tls with
   | none => Selectable.one cases
   | some session =>
+      -- A close_notify may have followed the final plaintext in the same read.
+      if ← session.peerClosed then return .received none
       Selectable.one <| cases.push <|
         Selectable.case session.writerFailureSelector fun _ => do
           let error := (← session.writerFailure?).getD
@@ -569,20 +578,21 @@ private partial def readerLoop (connection : Connection)
       -- The close owner cancelled this token and already owns retirement.
       failConnection connection (Error.connection .cancel "HTTP/2 connection closed locally")
   | .ok (.writerFailed error) => failAndRetire connection (transportError error)
-  | .ok (.received none) =>
-      failAndRetire connection (Error.connection .internalError
-        "HTTP/2 connection closed by peer")
-  | .ok (.received (some raw)) =>
+  | .ok (.received raw?) =>
       let plaintext? : Except IO.Error (Option ByteArray) ← try
-          match connection.tls with
-          | none => pure (Except.ok (some raw))
-          | some session => pure (Except.ok (← session.feedInbound raw))
+          match connection.tls, raw? with
+          | none, _ => pure (Except.ok raw?)
+          | some session, some raw => pure (Except.ok (← session.feedInbound raw))
+          | some session, none =>
+              session.receiveEOF
+              pure (Except.ok none)
         catch error => pure (Except.error error)
       match plaintext? with
       | .error error => failAndRetire connection (transportError error)
       | .ok none =>
-          failAndRetire connection (Error.connection .internalError
-            "TLS peer closed the HTTP/2 connection")
+          let message := if connection.tls.isSome then "TLS peer closed the HTTP/2 connection"
+            else "HTTP/2 connection closed by peer"
+          failAndRetire connection (Error.connection .internalError message)
       | .ok (some plaintext) =>
           if ← processInboundChunk connection plaintext then
             readerLoop connection none
@@ -684,28 +694,24 @@ def connectAsync (config : Config := {})
 def connect (config : Config := {}) : IO Connection :=
   Async.block (connectAsync config)
 
+/-- RFC 6066 §3 applies only to the routing name sent on the wire. -/
+private def sniName? (name : String) : Option String := do
+  let name := if name.endsWith "." then (name.dropEnd 1).toString else name
+  guard (TLS13.X509.PeerNames.validDNSHost name)
+  guard (TLS13.X509.Hostname.parseIPLiteral name).isNone
+  pure name
+
+/-- Chain-only verification for callers that explicitly disable hostname
+verification. The TLS engine handles the default authenticated policy. -/
 private def verifyTlsPeer (session : Http2.Tls.ClientSession)
-    (trustStore? : Option TLS13.X509.Chain.TrustStore) (tlsConfig : TlsConfig) : IO Unit := do
-  if tlsConfig.insecureSkipVerification then return
-  match trustStore? with
-  | none => throw (IO.userError
-      "TLS trust anchors are required unless insecureSkipVerification is enabled")
-  | some trustStore =>
-      let certificates ← session.peerCertificates
-      let some leaf := certificates[0]? | throw (IO.userError "TLS peer sent no certificate")
-      let presented := certificates.extract 1 certificates.size
-      let now := (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.toInt
-      let verified ← match TLS13.X509.Chain.validate now leaf presented trustStore with
-        | .ok verified => pure verified
-        | .error failure => throw (IO.userError s!"TLS certificate chain: {repr failure}")
-      if tlsConfig.verifyHostname then
-        match tlsConfig.verificationName.orElse fun _ => tlsConfig.serverName with
-        | none => throw (IO.userError
-            "TLS hostname verification requires a verificationName or serverName")
-        | some host =>
-            match TLS13.X509.Hostname.verifyHostname host verified.leaf with
-            | .ok () => pure ()
-            | .error failure => throw (IO.userError s!"TLS hostname: {repr failure}")
+    (trustStore : TLS13.X509.Chain.TrustStore) : IO Unit := do
+  let certificates ← session.peerCertificates
+  let some leaf := certificates[0]? | throw (IO.userError "TLS peer sent no certificate")
+  let presented := certificates.extract 1 certificates.size
+  let now := (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.toInt
+  match TLS13.X509.Chain.validate now leaf presented trustStore with
+  | .ok _ => pure ()
+  | .error failure => throw (IO.userError s!"TLS certificate chain: {repr failure}")
 
 def bootstrapTlsAsync (config : Config := {}) (tlsConfig : TlsConfig := {})
     (cancellation? : Option Std.CancellationToken := none) : Async TlsBootstrap := do
@@ -713,8 +719,9 @@ def bootstrapTlsAsync (config : Config := {}) (tlsConfig : TlsConfig := {})
   if tlsConfig.identity.isSome &&
       (tlsConfig.insecureSkipVerification || !tlsConfig.verifyHostname) then
     throw (IO.userError "TLS client identity requires authenticated peer and hostname verification")
-  if !tlsConfig.insecureSkipVerification && tlsConfig.verifyHostname &&
-      tlsConfig.verificationName.isNone && tlsConfig.serverName.isNone then
+  let verificationName := tlsConfig.verificationName.orElse fun _ => tlsConfig.serverName
+  let authenticate := !tlsConfig.insecureSkipVerification && tlsConfig.verifyHostname
+  if authenticate && verificationName.isNone then
     throw (IO.userError
       "TLS hostname verification requires a verificationName or serverName")
   let trustStore? ← if tlsConfig.insecureSkipVerification then
@@ -733,38 +740,47 @@ def bootstrapTlsAsync (config : Config := {}) (tlsConfig : TlsConfig := {})
   try
     socket.connect config.address
     if ← openingCancelled cancellation? then
-      shutdownSocket socket
       throw (openingCancelledError "TLS connection opening")
     socket.noDelay
-    let entropy ← IO.getRandomBytes 96
-    let peerAuth ← if tlsConfig.identity.isNone then pure none else
-      match trustStore?, tlsConfig.verificationName.orElse (fun _ => tlsConfig.serverName) with
+    let peerAuth ← if !authenticate then pure none else
+      match trustStore?, verificationName with
       | some trustStore, some hostname =>
           pure (some ({
             trustStore
             hostname
             now := (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.toInt
           } : _root_.Tls.Client.PeerAuthPolicy))
-      | _, _ => throw (IO.userError "TLS client identity requires trust anchors and a peer hostname")
+      | _, _ => throw (IO.userError "TLS verification requires trust anchors and a peer hostname")
+    let clientSigningEntropy ← match tlsConfig.identity with
+      | some identity => Http2.Tls.signingEntropy identity.signingKey
+      | none => pure {}
     let clientConfig : _root_.Tls.Client.Config := {
-      clientRandom := entropy.extract 0 32
-      x25519Private := entropy.extract 32 64
-      legacySessionId := entropy.extract 64 96
-      serverName := tlsConfig.serverName
+      clientRandom := ← HaclStar.Random.bytes 32
+      legacySessionId := ← HaclStar.Random.bytes 32
+      x25519Private := ← HaclStar.Random.sampleX25519Private
+      p256Private := some (← HaclStar.Random.sampleScalar .p256)
+      p384Private := some (← HaclStar.Random.sampleScalar .p384)
+      p521Private := some (← HaclStar.Random.sampleScalar .p521)
+      mlkemSeed := some (← HaclStar.Random.sampleMLKEMSeed)
+      initialKeyShareGroups := some #[.x25519mlkem768, .x25519, .secp256r1]
+      serverName := tlsConfig.serverName.bind sniName?
       alpnProtocols := tlsConfig.alpnProtocols
+      requireAlpn := tlsConfig.requireAlpn
+      cipherSuites := tlsConfig.cipherSuites
       identity := tlsConfig.identity
+      clientSigningEntropy
       peerAuth
     }
     let (session, initialInbound) ← Http2.Tls.ClientSession.establishWithLeftover
       socket clientConfig config.readSize cancellation? config.writerLimits
     sessionRef.set (some session)
     if ← openingCancelled cancellation? then
-      session.close
       throw (openingCancelledError "TLS connection opening")
-    verifyTlsPeer session trustStore? tlsConfig
-    if ← openingCancelled cancellation? then
-      session.close
-      throw (openingCancelledError "TLS peer verification")
+    if !tlsConfig.verifyHostname then
+      if let some trustStore := trustStore? then
+        verifyTlsPeer session trustStore
+        if ← openingCancelled cancellation? then
+          throw (openingCancelledError "TLS peer verification")
     pure { session, initialInbound }
   catch error =>
     match ← sessionRef.get with
@@ -798,7 +814,12 @@ end Connection
 
 def connectTlsAsync (config : Config := {}) (tlsConfig : TlsConfig := {})
     (cancellation? : Option Std.CancellationToken := none) : Async Connection := do
-  let bootstrap ← bootstrapTlsAsync config tlsConfig cancellation?
+  -- Only h2 can be adopted here. Require it before the client certificate
+  -- flight even when the caller's general-purpose ALPN list includes fallbacks.
+  unless tlsConfig.alpnProtocols.contains "h2" do
+    throw (IO.userError "HTTP/2 TLS requires offering the h2 ALPN protocol")
+  let bootstrap ← bootstrapTlsAsync config
+    { tlsConfig with alpnProtocols := #["h2"], requireAlpn := true } cancellation?
   try Connection.adoptTlsH2Async config bootstrap cancellation?
   catch error => bootstrap.close; throw error
 

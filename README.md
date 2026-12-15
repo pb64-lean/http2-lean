@@ -108,23 +108,61 @@ available when a consumer needs a smaller dependency closure.
 
 ## Security
 
+### TLS 1.3
+
+The cooperative sessions use the sans-I/O engines from `tls13-lean` at
+`54dc3e8`. Client and server `TlsConfig.cipherSuites` enable AES-128-GCM,
+AES-256-GCM and ChaCha20-Poly1305 by default. The client sends initial
+X25519MLKEM768, X25519 and P-256 key shares and can answer a HelloRetryRequest.
+Both endpoints sample fresh handshake secrets from the OS.
+
+The default client verifies the certificate chain and a DNS or IP
+subjectAltName before sending its Finished or any client credentials. A
+common name alone is insufficient. `verificationName` overrides `serverName`
+for verification. SNI uses only a valid DNS name with one optional trailing
+dot removed. IP literals never appear in SNI. HTTP/2 connections require
+`h2` before client authentication. For a generic `bootstrapTlsAsync` call,
+set `requireAlpn := true` to require selection from the offered protocols.
+
+Servers can keep using `certificateChain` and an Ed25519 `signingKey`, or
+supply `identity?` to use a validated Ed25519, ECDSA or RSA-PSS identity.
+`clientAuth` enables optional or required client certificates. The managed
+listener negotiates only `h2` and refreshes `clientAuth.now` from the system
+clock for each accepted connection. Both sessions expose
+`verifiedPeerChain?` after the peer's Finished authenticates the handshake.
+Callers constructing the upstream `Tls.Server.Config` directly should wrap
+an Ed25519 seed as `.ed25519 seed`.
+
+Application writes rotate keys at the engine's soft limit, including between
+records of a single write. A peer fatal alert discards queued writes and
+suppresses replies. On a local fatal error, the writer discards any unsent
+queued records and skips the alert because those records already consumed
+sequence numbers. With an empty queue, the writer attempts to send any
+committed reply from the failing read, then the fatal alert. Both share
+one queue reservation and remain subject to the writer limits.
+
+`close_notify` ends only the peer's write direction. Direct socket readers
+should check `peerClosed` after consuming plaintext and call `receiveEOF` on
+TCP EOF to detect truncation. `ServerSession.recvApp` handles both checks.
+
 ### Bounded writers and native retirement
 
 `Client.Config.writerLimits`, `Server.Config.writerLimits`, and the direct TLS
 session constructors accept positive byte/item limits (defaults: 8MiB/1024).
 Reservations include the send currently in flight, not only buffered FIFO
 entries. Producers never wait for capacity under a protocol/TLS mutex. Capacity
-exhaustion after protocol state has advanced poisons the connection; it never
-silently drops a frame or attempts an unsafe retry. TLS rejects an oversized
-application write before sealing and charges exact ciphertext bytes, including
-record overhead. Large application bodies should use acknowledged small chunks.
+exhaustion after protocol state has advanced poisons the connection. If queue
+admission fails after sealing, TLS terminates the session and clears the
+traffic keys. TLS rejects an oversized application write before sealing and
+charges exact ciphertext bytes, including record overhead. Large application
+bodies should use acknowledged small chunks.
 
-Failure/abort discards queued buffers and settles every acknowledged caller,
-including the in-flight ticket. Acknowledged success means the exact socket
-write completed, not merely that its bytes entered the queue. Graceful shutdown
-fences admission before draining. `writerStats` reports current/peak charges and
+Writer failure or abort discards queued buffers and wakes every caller waiting
+for acknowledgement, including the caller whose write is in flight. A successful
+acknowledgement means the socket write completed. Graceful shutdown stops
+admission before draining. `writerStats` reports current and peak charges and
 rejections. After forced retirement, a charge can remain for an in-flight native
-send whose completion cannot be confirmed; it is not reported as reclaimed.
+send whose completion cannot be confirmed.
 
 The pinned `Std.Async.TCP`/libuv API has no full cancel-send operation. The
 200ms retirement windows bound Lean cleanup waits and cancel retained Lean
