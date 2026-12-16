@@ -215,8 +215,9 @@ private def Wire.send (wire : Wire) (bytes : ByteArray) : IO Unit := do
         wire.budget.release bytes.size
         throw (← wire.admissionError)
 
-private def Wire.enqueueAcknowledged (wire : Wire) (bytes : ByteArray) :
-    IO (Except Error (IO.Promise (Except IO.Error Unit))) := do
+private abbrev WriteAdmission := Except Error (IO.Promise (Except IO.Error Unit))
+
+private def Wire.enqueueAcknowledged (wire : Wire) (bytes : ByteArray) : IO WriteAdmission := do
   unless ← wire.budget.reserve bytes.size do
     return .error (transportError (← wire.admissionError))
   let completion : IO.Promise (Except IO.Error Unit) <- IO.Promise.new
@@ -303,8 +304,12 @@ private inductive TunnelPhase where
   deriving Inhabited, DecidableEq
 
 private structure TunnelOwner where
-  inbound : Std.CloseableChannel (Except Error (ByteArray × Nat))
+  /-- Closing preserves queued DATA. Once drained, recv? uses the same outcome as wait. -/
+  inbound : Std.CloseableChannel ByteArray
   wakeup : Std.Notify
+  /-- Keep the END_STREAM admission error or acknowledgement even after the
+  handler retires. A reset does not count as a successful local half-close. -/
+  sendEnd : IO.Ref (Option WriteAdmission)
   terminal : IO.Ref (Option (Except Error Unit))
   terminalSignal : IO.Promise Unit
   task : IO.Ref (Option (AsyncTask Unit))
@@ -313,7 +318,6 @@ private structure ManagedTunnel where
   streamId : Nat
   owner : TunnelOwner
   phase : TunnelPhase := .deciding
-  sendClosed : Bool := false
   recvClosed : Bool := false
 
 private structure ManagedState where
@@ -341,16 +345,23 @@ private def findProtocolStream? (state : Connection.State) (streamId : Nat) :
 private def closeInbound (owner : TunnelOwner) : BaseIO Unit := do
   discard <| owner.inbound.close.toBaseIO
 
-private def signalInboundError (owner : TunnelOwner) (error : Error) : BaseIO Unit := do
-  discard <| owner.inbound.trySend (.error error)
-  closeInbound owner
-
 private def setTerminal (owner : TunnelOwner) (result : Except Error Unit) : IO Unit := do
   owner.terminal.modify fun
     | some existing => some existing
     | none => some result
   owner.terminalSignal.resolve ()
   owner.wakeup.notify
+
+private def failTunnelOwner (owner : TunnelOwner) (failure : Error) (cancelTask : Bool) : IO Unit := do
+  -- Admission failure can start shutdown before closeSend leaves the state
+  -- lock. Whichever path publishes first must retain the original error.
+  let failure := match ← owner.sendEnd.get with
+    | some (.error error) => error
+    | _ => failure
+  setTerminal owner (.error failure)
+  closeInbound owner
+  if cancelTask then
+    if let some task ← owner.task.get then IO.cancel task
 
 private def notifyTunnels (state : ManagedState) : IO Unit := do
   for tunnel in state.tunnels do tunnel.owner.wakeup.notify
@@ -381,14 +392,15 @@ private def newManagedState (config : Config) (applications : Applications) : Ma
 private def newTunnelOwner : IO TunnelOwner := do
   let inbound <- Std.CloseableChannel.new none
   let wakeup <- Std.Notify.new
+  let sendEnd <- IO.mkRef none
   let terminal <- IO.mkRef (none : Option (Except Error Unit))
   let terminalSignal : IO.Promise Unit <- IO.Promise.new
   let task <- IO.mkRef (none : Option (AsyncTask Unit))
-  pure { inbound, wakeup, terminal, terminalSignal, task }
+  pure { inbound, wakeup, sendEnd, terminal, terminalSignal, task }
 
 private def resetManagedStream (context : ConnectionContext) (streamId : Nat)
     (code : ErrorCode) (failure : Error) (cancelTask : Bool := true) : IO Unit := do
-  let affected : Option (TunnelOwner × Bool) <- context.state.atomically do
+  let (affected, sent) ← context.state.atomically do
     let state <- get
     let (protocol, frame?) <- match Connection.resetStream state.protocol streamId code with
       | .ok result => pure result
@@ -399,34 +411,40 @@ private def resetManagedStream (context : ConnectionContext) (streamId : Nat)
       | some tunnel => replaceTunnel { state with protocol } {
           tunnel with
           phase := .terminal
-          sendClosed := true
           recvClosed := true
         }
     set state
-    if let some frame := frame? then
-      context.wire.send (← asIO (Frame.encode frame))
-    pure (tunnel?.map fun tunnel => (tunnel.owner, cancelTask))
-  match affected with
-  | none => pure ()
-  | some (owner, cancelOwnerTask) =>
-      setTerminal owner (.error failure)
-      signalInboundError owner failure
-      if cancelOwnerTask then
-        if let some task <- owner.task.get then IO.cancel task
+    -- A racing END_STREAM failure may already have closed the writer.
+    -- Once marked terminal, this owner must be notified even if RST_STREAM fails.
+    let sent ← (frame?.forM fun frame => do
+      context.wire.send (← asIO (Frame.encode frame))).toBaseIO
+    pure (tunnel?.map (·.owner), sent)
+  if let some owner := affected then
+    failTunnelOwner owner failure cancelTask
+  if let .error error := sent then throw error
 
-private def completeTunnelIfClosed (context : ConnectionContext) (streamId : Nat) : IO Unit := do
-  let owner? : Option TunnelOwner <- context.state.atomically do
-    let state <- get
-    match findTunnel? state streamId with
-    | some tunnel =>
-        if tunnel.phase != .terminal && tunnel.sendClosed && tunnel.recvClosed then
-          set (replaceTunnel state { tunnel with phase := .terminal })
-          pure (some tunnel.owner)
-        else
-          pure none
-    | none => pure none
-  if let some owner := owner? then
-    setTerminal owner (.ok ())
+private def handleStreamFailure (streamId : Nat) (failure : Error) (cancelTask : Bool := true) :
+    AtomicT ManagedState IO Bool := do
+  let state ← get
+  let some tunnel := findTunnel? state streamId | return false
+  unless tunnel.phase == .terminal do
+    set (replaceTunnel state { tunnel with phase := .terminal, recvClosed := true })
+    failTunnelOwner tunnel.owner failure cancelTask
+  return true
+
+/-- Admission makes closeSend idempotent. Only a successful acknowledgement
+closes the local half. Never wait for the writer under the state lock. -/
+private def TunnelOwner.sendClosedSucceeded (owner : TunnelOwner) : BaseIO Bool := do
+  let some (.ok completion) ← owner.sendEnd.get | return false
+  unless ← completion.isResolved do return false
+  return completion.result?.get matches some (.ok ())
+
+private def completeTunnelIfClosed (streamId : Nat) : AtomicT ManagedState IO Unit := do
+  let state ← get
+  let some tunnel := findTunnel? state streamId | return
+  if tunnel.phase != .terminal && tunnel.recvClosed && (← tunnel.owner.sendClosedSucceeded) then
+    set (replaceTunnel state { tunnel with phase := .terminal })
+    setTerminal tunnel.owner (.ok ())
 
 private inductive TunnelSendStep where
   | wrote (count : Nat) (completion : IO.Promise (Except IO.Error Unit))
@@ -443,7 +461,7 @@ private partial def sendTunnelBytes (context : ConnectionContext) (streamId : Na
     | some tunnel =>
         if tunnel.phase != .active then
           pure (.failed (Error.stream streamId .streamClosed "tunnel is not active"))
-        else if tunnel.sendClosed then
+        else if (← tunnel.owner.sendEnd.get).isSome then
           pure (.failed (Error.stream streamId .streamClosed "tunnel send side is closed"))
         else
           match findProtocolStream? state.protocol streamId with
@@ -488,59 +506,48 @@ private def receiveTunnelBytes (context : ConnectionContext) (streamId : Nat)
       match <- owner.terminal.get with
       | some (.error error) => pure (.error error)
       | _ => pure (.ok none)
-  | some (.error error) => pure (.error error)
-  | some (.ok (bytes, credit)) =>
-      let credited : Except Error Unit <- context.state.atomically do
-        let state <- get
-        match Connection.acknowledgeData state.protocol streamId credit with
-        | .error error => pure (.error error)
-        | .ok (protocol, frames) =>
-            match encodeFrames frames with
-            | .error error => pure (.error error)
-            | .ok encoded =>
-                set { state with protocol }
-                try
-                  context.wire.send encoded
-                  pure (.ok ())
-                catch error =>
-                  pure (.error (transportError error))
-      match credited with
-      | .error error => pure (.error error)
-      | .ok () => pure (.ok (some bytes))
-
-private def closeTunnelSend (context : ConnectionContext) (streamId : Nat) :
-    Async (Except Error Unit) := do
-  let prepared : Except Error (Option (IO.Promise (Except IO.Error Unit))) <-
+  | some bytes =>
       context.state.atomically do
+        let state ← get
+        match Connection.acknowledgeData state.protocol streamId bytes.size with
+        | .error error => return .error error
+        | .ok (_, #[]) => pure ()
+        | .ok (protocol, frames) =>
+            let encoded ← match encodeFrames frames with
+              | .error error => return .error error
+              | .ok encoded => pure encoded
+            set { state with protocol }
+            -- Failed credit admission stops the connection. The bytes already
+            -- removed from the inbound queue still belong to this receive.
+            discard <| (context.wire.send encoded).toBaseIO
+        return .ok (some bytes)
+
+private def closeTunnelSend (context : ConnectionContext) (streamId : Nat)
+    (owner : TunnelOwner) : Async (Except Error Unit) := do
+  let prepared : WriteAdmission ← context.state.atomically do
+    if let some admission ← owner.sendEnd.get then return admission
+    if let some (.error failure) ← owner.terminal.get then return .error failure
     let state <- get
-    match findTunnel? state streamId with
-    | none => pure (.error (Error.stream streamId .streamClosed "tunnel is not active"))
-    | some tunnel =>
-        if tunnel.phase == .terminal then
-          pure (.error (Error.stream streamId .streamClosed "tunnel is closed"))
-        else if tunnel.sendClosed then
-          pure (.ok none)
-        else
-          match Connection.sendData state.protocol streamId ByteArray.empty true with
-          | .error error => pure (.error error)
-          | .ok (protocol, frames) =>
-              match encodeFrames frames with
-              | .error error => pure (.error error)
-              | .ok encoded =>
-                  let tunnel := { tunnel with sendClosed := true }
-                  set (replaceTunnel { state with protocol } tunnel)
-                  match <- context.wire.enqueueAcknowledged encoded with
-                  | .error error => pure (.error error)
-                  | .ok completion => pure (.ok (some completion))
-  match prepared with
-  | .error error => pure (.error error)
-  | .ok none => pure (.ok ())
-  | .ok (some completion) =>
-      match <- awaitWrite completion with
-      | .error error => pure (.error error)
-      | .ok () =>
-          completeTunnelIfClosed context streamId
-          pure (.ok ())
+    unless (findTunnel? state streamId).any (·.phase == .active) do
+      return .error (Error.stream streamId .streamClosed "tunnel is not active")
+    let (protocol, frames) ← match Connection.sendData state.protocol streamId .empty true with
+      | .error error => return .error error
+      | .ok result => pure result
+    let encoded ← match encodeFrames frames with
+      | .error error => return .error error
+      | .ok bytes => pure bytes
+    let admission ← context.wire.enqueueAcknowledged encoded
+    owner.sendEnd.set (some admission)
+    if let .ok _ := admission then set { state with protocol }
+    pure admission
+  let result ← match prepared with
+    | .error error => pure (.error error)
+    | .ok completion => awaitWrite completion
+  context.state.atomically (m := IO) do
+    match result with
+    | .error error => discard <| handleStreamFailure streamId error (cancelTask := false)
+    | .ok () => completeTunnelIfClosed streamId
+  return result
 
 private partial def waitTunnel (context : ConnectionContext) (streamId : Nat)
     (owner : TunnelOwner) : Async (Except Error Unit) := do
@@ -554,68 +561,55 @@ private def makeTunnel (context : ConnectionContext) (streamId : Nat)
     (owner : TunnelOwner) : ExtendedConnect.Tunnel := {
   sendBytesImpl := fun bytes => sendTunnelBytes context streamId bytes 0
   recvBytesImpl := receiveTunnelBytes context streamId owner
-  closeSendImpl := closeTunnelSend context streamId
+  closeSendImpl := closeTunnelSend context streamId owner
   cancelImpl := resetManagedStream context streamId .cancel
     (Error.stream streamId .cancel "tunnel cancelled locally") false
   waitImpl := waitTunnel context streamId owner
 }
 
-private def normalizedRejection (rejection : ExtendedConnect.Rejection) :
-    ExtendedConnect.Response :=
-  let response : ExtendedConnect.Response := {
-    status := rejection.status
-    headers := rejection.headers
-  }
-  if response.status < 200 || response.status >= 300 then response else { status := 500 }
+/-- Declining the request body also closes the peer's half, unless it already
+sent END_STREAM. Prepare all frames before committing the protocol state. -/
+private def prepareFinalResponse (protocol : Connection.State) (streamId : Nat)
+    (headers : Headers) : Except Error (Connection.State × ByteArray) := do
+  let (protocol, frames) ← Connection.sendHeaders protocol streamId headers true
+  if (Connection.stream? protocol streamId).any (·.phase.remoteOpen) then
+    let (protocol, reset?) ← Connection.resetStream protocol streamId .noError
+    return (protocol, ← encodeFrames (frames ++ reset?.toArray))
+  return (protocol, ← encodeFrames frames)
 
 private def commitRejection (context : ConnectionContext) (streamId : Nat)
-    (rejection : ExtendedConnect.Rejection) : IO (Except Error Unit) := do
-  let requested := normalizedRejection rejection
-  let response := match ExtendedConnect.encodeResponse requested with
-    | .ok headers => (requested, headers)
-    | .error _ =>
-        let fallback : ExtendedConnect.Response := { status := 500 }
-        (fallback, (ExtendedConnect.encodeResponse fallback).toOption.getD
-          (Headers.singleton ":status" "500"))
-  let committed : Except Error TunnelOwner <- context.state.atomically do
-    let state <- get
-    match findTunnel? state streamId with
-    | none => pure (.error (Error.stream streamId .streamClosed "request is no longer active"))
-    | some tunnel =>
-        if tunnel.phase == .terminal then
-          pure (.error (Error.stream streamId .streamClosed "request is no longer active"))
-        else
-          match Connection.sendHeaders state.protocol streamId response.2 true with
-          | .error error => pure (.error error)
-          | .ok (protocol, responseFrames) =>
-              let (protocol, resetFrames) <-
-                match findProtocolStream? protocol streamId with
-                | some stream =>
-                    if stream.phase.remoteOpen then
-                      match Connection.resetStream protocol streamId .noError with
-                      | .ok (protocol, some frame) => pure (protocol, #[frame])
-                      | .ok (protocol, none) => pure (protocol, #[])
-                      | .error _ => pure (protocol, #[])
-                    else pure (protocol, #[])
-                | none => pure (protocol, #[])
-              let frames := responseFrames ++ resetFrames
-              match encodeFrames frames with
-              | .error error => pure (.error error)
-              | .ok encoded =>
-                  let tunnel := {
-                    tunnel with phase := .terminal, sendClosed := true, recvClosed := true
-                  }
-                  set (replaceTunnel { state with protocol } tunnel)
-                  try
-                    context.wire.send encoded
-                    pure (.ok tunnel.owner)
-                  catch error => pure (.error (transportError error))
+    (rejection : ExtendedConnect.Rejection) : IO Unit := do
+  let requested : ExtendedConnect.Response := {
+    status := rejection.status, headers := rejection.headers
+  }
+  let fallback := Headers.singleton ":status" "500"
+  let headers := if ExtendedConnect.isSuccess requested then fallback
+    else (ExtendedConnect.encodeResponse requested).toOption.getD fallback
+  let committed : Except Error TunnelOwner ← context.state.atomically do
+    let state ← get
+    let some tunnel := findTunnel? state streamId
+      | return .error (Error.stream streamId .streamClosed "request is no longer active")
+    if tunnel.phase != .deciding then
+      return .error (Error.stream streamId .streamClosed "request is no longer pending")
+    match prepareFinalResponse state.protocol streamId headers with
+    | .error error => pure (.error error)
+    | .ok (protocol, encoded) =>
+        let tunnel := { tunnel with phase := .terminal, recvClosed := true }
+        set (replaceTunnel { state with protocol } tunnel)
+        try
+          context.wire.send encoded
+          pure (.ok tunnel.owner)
+        catch error => pure (.error (transportError error))
   match committed with
-  | .error error => pure (.error error)
+  | .error error =>
+      -- The peer may not allow even the rejection's field list. Terminate
+      -- the stream before retiring its only handler.
+      if error.code != .streamClosed then
+        resetManagedStream context streamId .internalError
+          (Error.stream streamId .internalError error.message) false
   | .ok owner =>
       closeInbound owner
       setTerminal owner (.ok ())
-      pure (.ok ())
 
 private def commitAcceptance (context : ConnectionContext) (streamId : Nat)
     (acceptance : ExtendedConnect.Acceptance) : IO (Except Error TunnelOwner) := do
@@ -649,34 +643,30 @@ private def commitAcceptance (context : ConnectionContext) (streamId : Nat)
                     pure (.ok tunnel.owner)
                   catch error => pure (.error (transportError error))
 
-private def retireTunnelApplication (context : ConnectionContext) (streamId : Nat) :
-    Async Unit := do
-  match <- closeTunnelSend context streamId with
-  | .error _ => pure ()
-  | .ok () =>
-      let remoteClosed : Bool <- context.state.atomically do
-        pure (((findTunnel? (← get) streamId).map (·.recvClosed)).getD true)
-      if remoteClosed then
-        completeTunnelIfClosed context streamId
-      else
-        resetManagedStream context streamId .cancel
-          (Error.stream streamId .cancel "tunnel application completed") false
+private def retireTunnelApplication (context : ConnectionContext) (streamId : Nat)
+    (owner : TunnelOwner) : Async Unit := do
+  let .ok () ← closeTunnelSend context streamId owner | return
+  let remoteOpen ← context.state.atomically do
+    pure ((findTunnel? (← get) streamId).any (!·.recvClosed))
+  if remoteOpen then
+    resetManagedStream context streamId .cancel
+      (Error.stream streamId .cancel "tunnel application completed") false
 
 private def runExtendedConnect (context : ConnectionContext) (streamId : Nat)
     (request : ExtendedConnect.Request) (handler : ExtendedConnect.Handler) : Async Unit := do
   let decision <- try handler request catch _ => pure (.reject { status := 500 })
   match decision with
   | .reject rejection =>
-      discard <| commitRejection context streamId rejection
+      commitRejection context streamId rejection
   | .accept acceptance =>
       match <- commitAcceptance context streamId acceptance with
       | .error _ =>
-          discard <| commitRejection context streamId { status := 500 }
+          commitRejection context streamId { status := 500 }
       | .ok owner =>
           let tunnel := makeTunnel context streamId owner
           try
             acceptance.run tunnel
-            retireTunnelApplication context streamId
+            retireTunnelApplication context streamId owner
           catch error =>
             resetManagedStream context streamId .internalError
               (Error.stream streamId .internalError
@@ -691,7 +681,7 @@ private def removeManagedTunnel (context : ConnectionContext) (streamId : Nat) :
 
 private def spawnExtendedConnect (context : ConnectionContext) (streamId : Nat)
     (request : ExtendedConnect.Request) (handler : ExtendedConnect.Handler)
-    (endStream : Bool) : IO (Except Error Unit) := do
+    (endStream : Bool) (gate : Task (Option Unit)) : IO (Except Error Unit) := do
   let owner <- newTunnelOwner
   let registered : Bool <- context.state.atomically do
     let state <- get
@@ -709,10 +699,9 @@ private def spawnExtendedConnect (context : ConnectionContext) (streamId : Nat)
   unless registered do
     return .error (Error.stream streamId .refusedStream "connection is draining")
   if endStream then closeInbound owner
-  let gate : IO.Promise Unit <- IO.Promise.new
   let task <- Async.toIO do
     try
-      match <- Async.ofTask gate.result? with
+      match <- Async.ofTask gate with
       | none => pure ()
       | some () =>
           let pending <- context.state.atomically do
@@ -721,7 +710,6 @@ private def spawnExtendedConnect (context : ConnectionContext) (streamId : Nat)
     finally
       removeManagedTunnel context streamId
   owner.task.set (some task)
-  gate.resolve ()
   pure (.ok ())
 
 private def sendFinalResponse (context : ConnectionContext) (streamId status : Nat) :
@@ -732,27 +720,14 @@ private def sendFinalResponse (context : ConnectionContext) (streamId status : N
     | .error error => return .error error
   context.state.atomically do
     let state <- get
-    match Connection.sendHeaders state.protocol streamId headers true with
+    match prepareFinalResponse state.protocol streamId headers with
     | .error error => pure (.error error)
-    | .ok (protocol, responseFrames) =>
-        let (protocol, resetFrames) <-
-          match findProtocolStream? protocol streamId with
-          | some stream =>
-              if stream.phase.remoteOpen then
-                match Connection.resetStream protocol streamId .noError with
-                | .ok (protocol, some reset) => pure (protocol, #[reset])
-                | .ok (protocol, none) => pure (protocol, #[])
-                | .error _ => pure (protocol, #[])
-              else pure (protocol, #[])
-          | none => pure (protocol, #[])
-        match encodeFrames (responseFrames ++ resetFrames) with
-        | .error error => pure (.error error)
-        | .ok encoded =>
-            set { state with protocol }
-            try
-              context.wire.send encoded
-              pure (.ok ())
-            catch error => pure (.error (transportError error))
+    | .ok (protocol, encoded) =>
+        set { state with protocol }
+        -- The stream is already closed. Let dispatch capture a failed write
+        -- instead of attempting a reset that can no longer emit a frame.
+        context.wire.send encoded
+        pure (.ok ())
 
 private def requestTokenCharacter (character : Char) : Bool :=
   Header.isTokenCharacter character
@@ -785,7 +760,7 @@ private def validateRequestFieldSection (headers : Headers) : Except Error Unit 
       if connectionSpecificField header.name then
         throw (Error.invalidArgument
           s!"HTTP/2 connection-specific field is forbidden: {header.name}")
-      if header.name == "te" && header.value.toLower != "trailers" then
+      unless header.validTE true do
         throw (Error.invalidArgument "HTTP/2 TE field value must be trailers")
   let methods := headers.getAll ":method"
   unless methods.size == 1 do
@@ -818,7 +793,8 @@ private def validateRequestFieldSection (headers : Headers) : Except Error Unit 
     throw (Error.invalidArgument "the :protocol pseudo-header requires :method CONNECT")
 
 private def handleHeaders (context : ConnectionContext) (applications : Applications)
-    (streamId : Nat) (headers : Headers) (endStream trailers : Bool) : IO Unit := do
+    (streamId : Nat) (headers : Headers) (endStream trailers : Bool)
+    (gate : Task (Option Unit)) : IO Unit := do
   let closing <- context.state.atomically do pure (← get).closing
   if closing then
     resetManagedStream context streamId .refusedStream
@@ -861,122 +837,99 @@ private def handleHeaders (context : ConnectionContext) (applications : Applicat
       | .ok () => pure ()
       | .error error => resetManagedStream context streamId error.code error
   | some handler =>
-      match <- spawnExtendedConnect context streamId request handler endStream with
+      match <- spawnExtendedConnect context streamId request handler endStream gate with
       | .ok () => pure ()
       | .error error => resetManagedStream context streamId error.code error
 
-private def handleTunnelData (context : ConnectionContext) (streamId : Nat)
-    (bytes : ByteArray) (endStream : Bool) : IO Unit := do
-  let target? : Option TunnelOwner <- context.state.atomically do
-    let state <- get
-    match findTunnel? state streamId with
-    | none => pure none
-    | some tunnel =>
-        if tunnel.phase == .terminal || tunnel.recvClosed then
-          pure none
-        else
-          let tunnel := { tunnel with recvClosed := endStream }
-          set (replaceTunnel state tunnel)
-          pure (some tunnel.owner)
-  match target? with
-  | none =>
-      resetManagedStream context streamId .streamClosed
-        (Error.stream streamId .streamClosed "DATA arrived without an active tunnel")
-  | some owner =>
-      let admitted <- if bytes.isEmpty then pure true
-        else owner.inbound.trySend (.ok (bytes, bytes.size))
-      unless admitted do
-        resetManagedStream context streamId .cancel
-          (Error.stream streamId .cancel "tunnel receive side is closed")
-        return
-      if endStream then closeInbound owner
-      owner.wakeup.notify
-      completeTunnelIfClosed context streamId
-
-private def handleStreamFailure (context : ConnectionContext) (streamId : Nat)
-    (failure : Error) : IO Unit := do
-  let affected : Option TunnelOwner <- context.state.atomically do
-    let state <- get
-    match findTunnel? state streamId with
-    | none => pure none
-    | some tunnel =>
-        if tunnel.phase == .terminal then pure none
-        else
-          set (replaceTunnel state {
-            tunnel with phase := .terminal, sendClosed := true, recvClosed := true
-          })
-          pure (some tunnel.owner)
-  if let some owner := affected then
-    setTerminal owner (.error failure)
-    signalInboundError owner failure
-    if let some task <- owner.task.get then IO.cancel task
-
-private def handlePeerReset (context : ConnectionContext) (streamId : Nat)
-    (code : ErrorCode) : IO Unit :=
-  handleStreamFailure context streamId
-    (Error.stream streamId code "peer reset the HTTP/2 stream")
-
-private def handleEvent (context : ConnectionContext) (applications : Applications) :
-    Connection.Event -> IO Unit
-  | .headers streamId headers endStream trailers =>
-      handleHeaders context applications streamId headers endStream trailers
+/-- Publish each event for an existing tunnel while committing the protocol
+state. A new stream's events must wait for dispatch of its opening HEADERS. -/
+private def publishTunnelEvent (event : Connection.Event) : AtomicT ManagedState IO Bool := do
+  match event with
   | .data streamId bytes endStream =>
-      handleTunnelData context streamId bytes endStream
-  | .reset streamId code => handlePeerReset context streamId code
+      let state ← get
+      let some tunnel := findTunnel? state streamId | return false
+      if tunnel.phase == .terminal || tunnel.recvClosed then return false
+      unless bytes.isEmpty do
+        unless ← tunnel.owner.inbound.trySend bytes do return false
+      if endStream then
+        set (replaceTunnel state { tunnel with recvClosed := true })
+        closeInbound tunnel.owner
+        completeTunnelIfClosed streamId
+      return true
+  | .reset streamId code =>
+      handleStreamFailure streamId (Error.stream streamId code "peer reset the HTTP/2 stream")
   | .streamError streamId code message =>
-      handleStreamFailure context streamId (Error.stream streamId code message)
-  | .settingsChanged _ => pure ()
-  | .settingsAcknowledged => pure ()
+      handleStreamFailure streamId (Error.stream streamId code message)
+  | _ => return false
+
+private def handleEvent (context : ConnectionContext) (applications : Applications)
+    (event : Connection.Event) (gate : Task (Option Unit)) : IO Unit := do
+  match event with
+  | .headers streamId headers endStream trailers =>
+      handleHeaders context applications streamId headers endStream trailers gate
+  | .data .. | .reset .. | .streamError .. =>
+      unless ← context.state.atomically (publishTunnelEvent event) do
+        if let .data streamId .. := event then
+          resetManagedStream context streamId .streamClosed
+            (Error.stream streamId .streamClosed "DATA arrived without an active tunnel")
   | .pingAcknowledged payload =>
       context.state.atomically do
-        let state <- get
+        let state ← get
         if state.pendingPing == some payload then
           set { state with pendingPing := none }
-  | .goAway _ _ _ => pure ()
-  | .priority _ => pure ()
+  | .settingsChanged _ | .settingsAcknowledged | .goAway .. | .priority _ => pure ()
 
 private structure ProcessedBytes where
   events : Array Connection.Event := #[]
   error? : Option Error := none
 
+private def commitPlaintext (context : ConnectionContext) (bytes : ByteArray) :
+    IO (Except Error ProcessedBytes) :=
+  context.state.atomically do
+    let state ← get
+    let result ← match Connection.processBytes state.protocol bytes with
+      | .error error => return .error error
+      | .ok result => pure result
+    let encoded ← match encodeFrames result.outbound with
+      | .error error => return .error error
+      | .ok encoded => pure encoded
+    set { state with protocol := result.state }
+    let events ← result.events.filterM fun event => return !(← publishTunnelEvent event)
+    -- A failed automatic WINDOW_UPDATE cannot undo committed inbound events.
+    let error? ← try
+      context.wire.send encoded
+      pure result.error?
+    catch error => pure (some (transportError error))
+    notifyTunnels (← get)
+    return .ok { events, error? }
+
+/-- New handlers share a gate so that even an immediately retiring handler
+sees all DATA and terminal events from its opening read. A failed write must
+neither skip later events nor replace an earlier connection error. -/
+private def dispatchEvents (context : ConnectionContext) (applications : Applications)
+    (processed : ProcessedBytes) : BaseIO (Option Error) := do
+  if processed.events.isEmpty then return processed.error?
+  let gate : IO.Promise Unit ← IO.Promise.new
+  let mut error? := processed.error?
+  for event in processed.events do
+    if let .error error ← (handleEvent context applications event gate.result?).toBaseIO then
+      error? := error? <|> some (transportError error)
+  gate.resolve ()
+  return error?
+
 private def processPlaintext (context : ConnectionContext) (applications : Applications)
     (bytes : ByteArray) : IO (Except Error Unit) := do
-  let processed : Except Error ProcessedBytes <- context.state.atomically do
-    let state <- get
-    match Connection.processBytes state.protocol bytes with
-    | .error error => pure (.error error)
-    | .ok result =>
-        match encodeFrames result.outbound with
-        | .error error => pure (.error error)
-        | .ok encoded =>
-            let next := { state with protocol := result.state }
-            set next
-            try
-              context.wire.send encoded
-              notifyTunnels next
-              pure (.ok { events := result.events, error? := result.error? })
-            catch error => pure (.error (transportError error))
-  match processed with
-  | .error error =>
-      match error.scope with
-      | .stream streamId =>
-          resetManagedStream context streamId error.code error
-          pure (.ok ())
-      | .connection => pure (.error error)
-      | .localInput =>
-          pure (.error (Error.connection .internalError error.message))
-  | .ok processed =>
-      for event in processed.events do handleEvent context applications event
-      match processed.error? with
-      | none => pure (.ok ())
-      | some error =>
-          match error.scope with
-          | .stream streamId =>
-              resetManagedStream context streamId error.code error
-              pure (.ok ())
-          | .connection => pure (.error error)
-          | .localInput =>
-              pure (.error (Error.connection .internalError error.message))
+  let error? ← match ← commitPlaintext context bytes with
+    | .error error => pure (some error)
+    | .ok processed => dispatchEvents context applications processed
+  let some error := error? | return .ok ()
+  match error.scope with
+  | .stream streamId =>
+      if let .error failure ← (resetManagedStream context streamId error.code error).toBaseIO then
+        return .error (Error.connection .internalError (toString failure))
+      pure (.ok ())
+  | .connection => pure (.error error)
+  | .localInput => pure (.error (Error.connection .internalError error.message))
 
 private def isDrainedState (state : ManagedState) : Bool :=
   state.protocol.streams.all (·.phase == .closed) &&
@@ -1202,7 +1155,7 @@ private def cancelOwnedTunnels (connection : ActiveConnection) (failure : Error)
         (tunnels.push tunnel, owners.push tunnel.owner)
       else
         (tunnels.push {
-          tunnel with phase := .terminal, sendClosed := true, recvClosed := true
+          tunnel with phase := .terminal, recvClosed := true
         }, owners.push tunnel.owner)
     set { state with closing := true, tunnels }
     pure owners
@@ -1211,9 +1164,7 @@ private def cancelOwnedTunnels (connection : ActiveConnection) (failure : Error)
   if let some wire ← connection.wire.get then
     wire.stopAdmission (IO.userError failure.message)
   for owner in owners do
-    setTerminal owner (.error failure)
-    signalInboundError owner failure
-    if let some task <- owner.task.get then IO.cancel task
+    failTunnelOwner owner failure (cancelTask := true)
   -- Share one bound across handlers, including those ignoring cancellation.
   let deadlineMs := (← IO.monoMsNow) + 200
   for owner in owners do

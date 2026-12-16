@@ -106,18 +106,18 @@ private def forbiddenHttp2FieldName (name : String) : Bool :=
     name == "proxy-connection" || name == "transfer-encoding" ||
     name == "upgrade"
 
-private def validateFieldValue (kind value : String) : Except Error Unit := do
-  unless Header.validFieldValue (Header.of "x-value" value) do
-    throw (Error.invalidArgument s!"invalid HTTP/2 {kind} value")
+private def validatePseudoHeader (header : Header) : Except Error Unit := do
+  unless header.nameOctets?.isNone && header.validFieldValue do
+    throw (Error.invalidArgument s!"invalid HTTP/2 pseudo-header {header.name}")
 
-private def validateOrdinaryHeader (header : Header) : Except Error Unit := do
+private def validateOrdinaryHeader (header : Header) (isRequest : Bool) : Except Error Unit := do
   unless Header.validFieldName header do
     throw (Error.invalidArgument s!"invalid HTTP/2 field name {header.name}")
   if forbiddenHttp2FieldName header.name then
     throw (Error.invalidArgument
       s!"HTTP/2 connection-specific field is forbidden: {header.name}")
-  if header.name == "te" && header.value.toLower != "trailers" then
-    throw (Error.invalidArgument "HTTP/2 TE field value must be trailers")
+  unless header.validTE isRequest do
+    throw (Error.invalidArgument "HTTP/2 permits TE only as trailers in a request")
   unless Header.validFieldValue header do
     throw (Error.invalidArgument s!"invalid HTTP/2 field value for {header.name}")
 
@@ -141,9 +141,9 @@ private def validateRequestHeader (header : Header) : Except Error Unit := do
     unless requestPseudoHeader header.name do
       throw (Error.invalidArgument
         s!"invalid extended CONNECT pseudo-header {header.name}")
-    validateFieldValue s!"pseudo-header {header.name}" header.value
+    validatePseudoHeader header
   else
-    validateOrdinaryHeader header
+    validateOrdinaryHeader header true
 
 private def ordinaryHeaders (headers : Headers) : Headers :=
   headers.filter fun header => !header.name.startsWith ":"
@@ -166,15 +166,18 @@ def decodeRequest (headers : Headers) : Except Error Request := do
       RequestTarget.validAuthority scheme authority do
     throw (Error.invalidArgument
       "extended CONNECT scheme, authority, or path is not a valid request target")
+  unless RequestTarget.hostMatchesAuthority headers scheme authority do
+    throw (Error.invalidArgument "invalid, duplicate, or inconsistent HTTP/2 Host")
   pure { protocol, scheme, authority, path, headers := ordinaryHeaders headers }
 
-private def validateOrdinaryOutbound (kind : String) (headers : Headers) :
+private def validateOrdinaryOutbound (headers : Headers) (isRequest : Bool) :
     Except Error Unit := do
   for header in headers do
     if header.name.startsWith ":" then
+      let kind := if isRequest then "request" else "response"
       throw (Error.invalidArgument
-        s!"{kind} headers must not contain pseudo-header {header.name}")
-    validateOrdinaryHeader header
+        s!"extended CONNECT {kind} headers must not contain pseudo-header {header.name}")
+    validateOrdinaryHeader header isRequest
 
 /-- Construct a validated RFC 8441 extended CONNECT request field section. -/
 def encodeRequest (request : Request) : Except Error Headers := do
@@ -185,10 +188,12 @@ def encodeRequest (request : Request) : Except Error Headers := do
       RequestTarget.validAuthority request.scheme request.authority do
     throw (Error.invalidArgument
       "extended CONNECT scheme, authority, or path is not a valid request target")
-  validateFieldValue "`:scheme` pseudo-header" request.scheme
-  validateFieldValue "`:authority` pseudo-header" request.authority
-  validateFieldValue "`:path` pseudo-header" request.path
-  validateOrdinaryOutbound "extended CONNECT request" request.headers
+  validatePseudoHeader (Header.of ":scheme" request.scheme)
+  validatePseudoHeader (Header.of ":authority" request.authority)
+  validatePseudoHeader (Header.of ":path" request.path)
+  validateOrdinaryOutbound request.headers true
+  unless RequestTarget.hostMatchesAuthority request.headers request.scheme request.authority do
+    throw (Error.invalidArgument "invalid, duplicate, or inconsistent HTTP/2 Host")
   pure <| Headers.empty
     |>.insert ":method" "CONNECT"
     |>.insert ":protocol" request.protocol
@@ -207,9 +212,9 @@ private def validateResponseHeader (header : Header) : Except Error Unit := do
     unless header.name == ":status" do
       throw (Error.invalidArgument
         s!"invalid extended CONNECT response pseudo-header {header.name}")
-    validateFieldValue "`:status` pseudo-header" header.value
+    validatePseudoHeader header
   else
-    validateOrdinaryHeader header
+    validateOrdinaryHeader header false
 
 /-- Validate and project one extended CONNECT response field section.
 Informational responses are returned to let the connection state enforce their
@@ -217,6 +222,8 @@ sequencing. Status 101 is forbidden in HTTP/2. -/
 def decodeResponse (headers : Headers) : Except Error Response := do
   validatePseudoHeaderLayout headers
   headers.forM validateResponseHeader
+  unless RequestTarget.validHostFields headers do
+    throw (Error.invalidArgument "invalid or duplicate HTTP/2 Host")
   let raw ← singletonPseudo headers ":status"
   let status ← match parseStatus raw with
     | some status => pure status
@@ -230,7 +237,9 @@ def encodeResponse (response : Response) : Except Error Headers := do
   if response.status < 200 || response.status > 599 then
     throw (Error.invalidArgument
       "extended CONNECT final response status is outside 200..599")
-  validateOrdinaryOutbound "extended CONNECT response" response.headers
+  validateOrdinaryOutbound response.headers false
+  unless RequestTarget.validHostFields response.headers do
+    throw (Error.invalidArgument "invalid or duplicate HTTP/2 Host")
   pure <| (Headers.singleton ":status" (toString response.status)).append response.headers
 
 /-- Whether a final response establishes the extended CONNECT tunnel. -/

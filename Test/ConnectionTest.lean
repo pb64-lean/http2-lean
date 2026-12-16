@@ -65,7 +65,7 @@ private def testSettings : IO Unit := do
   let server := Connection.initial .server advertised
   let serverValues := Connection.initialSettingsValues server
   expect (!(serverValues.any fun setting => setting.id == .enablePush))
-    "a server emitted the client-only SETTINGS_ENABLE_PUSH value"
+    "the server preface unexpectedly included SETTINGS_ENABLE_PUSH"
   let serverWire ← requireOk <| Connection.initialWireBytes server
   let serverFrames ← requireOk <| Frame.decodeAll serverWire
   expect (serverFrames.size == 1)
@@ -88,10 +88,17 @@ private def testSettings : IO Unit := do
     "a non-ack SETTINGS frame did not produce one acknowledgement"
   expect (events.size == 1) "the settings transition did not emit one event"
 
-  let invalid ← requireOk <| Http2.Settings.frame #[{ id := .enablePush, value := 1 }]
-  let error ← requireError (Connection.processFrame (Connection.initial .client) invalid)
-    "a server SETTINGS_ENABLE_PUSH value was accepted"
-  expect (error.code == .protocolError) "invalid SETTINGS used the wrong error code"
+  let disabled ← requireOk <| Http2.Settings.frame #[{ id := .enablePush, value := 0 }]
+  let (state, automatic, events) ← requireOk <| Connection.processFrame client disabled
+  expect (!state.peerSettings.enablePush && automatic.size == 1 &&
+      Http2.Settings.isAck automatic[0]! && events.size == 1)
+    "server SETTINGS_ENABLE_PUSH=0 was not applied and acknowledged"
+  for value in #[1, 2] do
+    let invalid ← requireOk <| Http2.Settings.frame #[{ id := .enablePush, value }]
+    let error ← requireError (Connection.processFrame (Connection.initial .client) invalid)
+      s!"server SETTINGS_ENABLE_PUSH={value} was accepted"
+    expect (error.scope == .connection && error.code == .protocolError)
+      "invalid SETTINGS used the wrong error scope or code"
 
 private def testStreamIdentityAndHeaders : IO Unit := do
   let fields := Headers.empty

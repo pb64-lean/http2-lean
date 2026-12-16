@@ -307,38 +307,45 @@ private def decodeChunkCandidate (state : DecodeState) (chunk : ByteArray) :
   let source := state.buffered.append chunk
   parseBufferedCursor source 0 #[]
 
-private def parseBufferedCursorBounded (source : ByteArray) (offset maxPayloadLength : Nat)
-    (frames : Array Frame) : BoundedDecodeResult :=
-  if source.size < offset + frameHeaderSize then
-    { state := finishDecodeCursor source offset frames }
-  else
-    let header := decodeHeaderAt source offset
-    if header.length > maxPayloadLength then
-      {
-        state := { buffered := ByteArray.empty, frames }
-        error? := some (Error.connection .frameSizeError
-          "received frame exceeds SETTINGS_MAX_FRAME_SIZE")
-      }
+/-- Apply each frame before checking the next header against the current
+payload limit. Return the committed prefix and any incomplete suffix. A
+terminal error discards the remainder without waiting for its payload. -/
+def foldChunkBounded (state : DecodeState) (chunk : ByteArray) (initial : α)
+    (maxPayloadLength : α → Nat) (step : α → Frame → α × Option Error) :
+    α × DecodeState × Option Error :=
+  let source := state.buffered.append chunk
+  let rec loop (offset : Nat) (acc : α) : α × DecodeState × Option Error :=
+    if source.size < offset + frameHeaderSize then
+      (acc, finishDecodeCursor source offset #[], none)
     else
+      let header := decodeHeaderAt source offset
       let next := offset + frameHeaderSize + header.length
-      if source.size < next then
-        { state := finishDecodeCursor source offset frames }
+      if header.length > maxPayloadLength acc then
+        (acc, {}, some (Error.connection .frameSizeError
+          "received frame exceeds SETTINGS_MAX_FRAME_SIZE"))
+      else if source.size < next then
+        (acc, finishDecodeCursor source offset #[], none)
       else
-        parseBufferedCursorBounded source next maxPayloadLength (frames.push {
+        match step acc {
           header
           payload := source.extract (offset + frameHeaderSize) next
-        })
+        } with
+        | (updated, none) => loop next updated
+        | (updated, some error) => (updated, {}, some error)
   termination_by source.size - offset
   decreasing_by
     simp_all +zetaDelta only [frameHeaderSize]
     omega
+  loop 0 initial
 
 /-- Decode complete frames while rejecting an oversized declared payload as
 soon as its nine-byte header is available. The oversized payload is neither
 awaited nor retained. -/
 def decodeChunkBounded (state : DecodeState) (chunk : ByteArray)
     (maxPayloadLength : Nat) : Except Error BoundedDecodeResult :=
-  .ok <| parseBufferedCursorBounded (state.buffered.append chunk) 0 maxPayloadLength #[]
+  let (frames, decoder, error?) := foldChunkBounded state chunk #[]
+    (fun _ => maxPayloadLength) (fun frames frame => (frames.push frame, none))
+  .ok { state := { decoder with frames }, error? }
 
 private theorem finishDecodeCursor_eq (source : ByteArray) (offset : Nat)
     (frames : Array Frame) :

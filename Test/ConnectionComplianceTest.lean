@@ -270,6 +270,13 @@ private def testClosedStreamRetention : IO Unit := do
   expect (state.streams.size == Connection.maximumClosedStreamRecords &&
       !(state.streams.any (·.id == 1)))
     "closed stream retention was not bounded or did not prune the oldest record"
+  let (afterRead, credit) ← requireOk <| Connection.acknowledgeData state 1 7
+  expect (afterRead.streams == state.streams && credit.isEmpty)
+    "consuming buffered bytes after pruning reopened or credited a closed stream"
+  let error ← requireError (Connection.acknowledgeData state state.nextLocalStreamId 7)
+    "a never-opened stream accepted receive credit"
+  expect (error.scope == .stream state.nextLocalStreamId && error.code == .streamClosed)
+    "an idle stream credit error used the wrong scope or code"
 
   let reset ← requireOk <| RstStream.frame 1 .cancel
   let (stateAfterReset, automatic, events) ← requireOk <|
@@ -522,6 +529,51 @@ private def testLocalSettingsActivateOnAcknowledgement : IO Unit := do
   expect (automatic.isEmpty && events.size == 1)
     "required post-ack HPACK table-size update was rejected"
 
+private def testAcknowledgedFrameSizeWithinChunk : IO Unit := do
+  let ack ← requireOk <| Http2.Settings.frame #[] true
+  let payload := ByteArray.mk (Array.replicate 16385 0x5a)
+  let data := dataFrame 1 payload
+  let wire ← requireOk <| Frame.encodeBatch #[ack, data]
+  let fixed ← requireOk <| Frame.decodeChunkBounded {} wire defaultMaxFramePayloadLength
+  expect (fixed.state.frames == #[ack] && fixed.state.buffered.isEmpty &&
+      fixed.error?.any (·.code == .frameSizeError))
+    "the fixed-limit decoder lost the frame preceding an oversized header"
+  let oversized ← requireOk <| Frame.encodeHeader {
+    length := 32769, frameType := .data, streamId := 1
+  }
+  for role in #[Connection.Role.client, .server] do
+    let initial := {
+      Connection.initial role { maxFrameSize := 32768 } with
+      prefaceReceived := true
+      receivedSettings := true
+      streams := #[{ id := 1, phase := .open, receivedHeaders := true }]
+      nextLocalStreamId := if role == .client then 3 else 2
+      lastPeerStreamId := if role == .server then 1 else 0
+    }
+    let before ← requireOk <| Connection.processBytes initial
+      (← requireOk <| Frame.encodeHeader data.header)
+    expect (before.error?.any (fun e => e.scope == .connection && e.code == .frameSizeError))
+      "a peer used the increased frame size before acknowledging SETTINGS"
+    -- The intact chunk and splits inside either header or payload must agree.
+    for split in #[0, 4, frameHeaderSize, frameHeaderSize + 3, wire.size - 1] do
+      let first ← requireOk <| Connection.processBytes initial (wire.extract 0 split)
+      expect (first.error?.isNone && first.outbound.isEmpty)
+        "fragmented input failed before completing the DATA frame"
+      let result ← requireOk <|
+        Connection.processBytes first.state (wire.extract split wire.size)
+      expect (result.error?.isNone && result.state.decoder.buffered.isEmpty &&
+          result.state.peerKnownLocalSettings.maxFrameSize == 32768 &&
+          result.outbound.size == 1 && hasConnectionCredit result.outbound payload.size)
+        s!"SETTINGS ACK did not activate MAX_FRAME_SIZE at split {split}"
+      match (first.events ++ result.events).toList with
+      | [.settingsAcknowledged, .data 1 actual false] =>
+          expect (actual == payload) "the large frame payload changed during decoding"
+      | _ => fail "SETTINGS ACK and large DATA were not delivered in order"
+    let over ← requireOk <| Connection.processBytes initial (wire.append oversized)
+    expect (over.error?.any (fun e => e.scope == .connection && e.code == .frameSizeError) &&
+        over.events.size == 2 && over.state.decoder.buffered.isEmpty)
+      "the new frame-size bound was not enforced at the next oversized header"
+
 private def testConfiguredConcurrentStreamCapBeforeAcknowledgement : IO Unit := do
   let configured : Connection.Settings := { maxConcurrentStreams := some 1 }
   let state := {
@@ -542,7 +594,7 @@ private def testConfiguredConcurrentStreamCapBeforeAcknowledgement : IO Unit := 
       hasStreamError events 3 .refusedStream)
     "a second pre-ack stream exceeded the configured resource cap without refusal"
 
-private def testSkippedPeerStreamCannotBeReopened : IO Unit := do
+private def testClosedPeerStreamCannotBeReopened : IO Unit := do
   let (higherBlock, encoder) ← requireOk <|
     Hpack.encodeHeaderBlock {} (request "GET" "/higher")
   let (lowerBlock, _) ← requireOk <|
@@ -559,6 +611,34 @@ private def testSkippedPeerStreamCannotBeReopened : IO Unit := do
   expect (processed.error?.any fun error =>
       error.scope == .connection && error.code == .protocolError)
     "reopening a skipped peer stream was not a connection protocol error"
+
+  let oversized := request |>.insert "x" "123456"
+  expect (Headers.listSize oversized == 217)
+    "the skipped stream fixture must exceed the 200-byte field limit by 17 bytes"
+  let (oversizedBlock, _) ← requireOk <| Hpack.encodeHeaderBlock encoder oversized
+  let wire ← requireOk <| Frame.encodeBatch #[higher, headersFrame 3 oversizedBlock true]
+  let limited := {
+    state with localSettings := { state.localSettings with maxHeaderListSize := some 200 }
+  }
+  let processed ← requireOk <| Connection.processBytes limited wire
+  expect (processed.events.size == 1 && processed.state.lastPeerStreamId == 5 &&
+      processed.outbound.isEmpty && processed.error?.any (fun error =>
+        error.scope == .connection && error.code == .protocolError))
+    "a stream-level header limit masked the connection error for skipped stream 3"
+
+  let (halfClosed, _, _) ← requireOk <| Connection.processFrame limited higher
+  let reset ← requireOk <| RstStream.frame 5 .cancel
+  let (afterReset, _, _) ← requireOk <| Connection.processFrame halfClosed reset
+  let (afterEnd, _) ← requireOk <|
+    Connection.sendHeaders halfClosed 5 (Headers.singleton ":status" "200") true
+  for (cause, closed) in #[("RST_STREAM", afterReset), ("END_STREAM", afterEnd)] do
+    expect ((Connection.stream? closed 5).any fun stream =>
+        stream.phase == .closed && !stream.locallyReset)
+      s!"{cause} did not leave a retained closed stream"
+    let error ← requireError (Connection.processFrame closed (headersFrame 5 oversizedBlock true))
+      s!"oversized HEADERS after {cause} did not fail the connection"
+    expect (error.scope == .connection && error.code == .protocolError)
+      s!"a stream-level header limit masked the connection error after {cause}"
 
 private def testServerPrefaceOwnership : IO Unit := do
   let split := 7
@@ -596,7 +676,8 @@ def main : IO Unit := do
   testWireFieldOctets
   testCompositionQueries
   testLocalSettingsActivateOnAcknowledgement
+  testAcknowledgedFrameSizeWithinChunk
   testConfiguredConcurrentStreamCapBeforeAcknowledgement
-  testSkippedPeerStreamCannotBeReopened
+  testClosedPeerStreamCannotBeReopened
   testServerPrefaceOwnership
   IO.println "HTTP/2 connection compliance tests passed"

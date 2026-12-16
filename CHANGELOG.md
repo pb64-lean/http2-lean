@@ -9,8 +9,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- Bazel and Lake now build with Lean 4.35.0. Bazel uses the Nix toolchain
-  supplied by `rules_lean`, and both build systems pin the same `tls13-lean` revision.
+- Bazel and Lake now build with Lean 4.35.0 and `tls13-lean` at `025ec49c`.
+  Bazel uses the Nix toolchain supplied by `rules_lean`.
+
+### Fixed
+
+- CONNECT rejections release stream capacity and reset the stream if a response
+  cannot be sent. Client tunnels retain unread DATA and terminal status without
+  requiring a call to `wait`. Both endpoints support repeated `closeSend` calls
+  and reads after stream pruning.
+- Graceful TLS shutdown drains admitted writes before sending `close_notify`
+  even when the writer queue is full.
+- SETTINGS take effect in frame order across read boundaries. Clients queue
+  the SETTINGS acknowledgement before opening an enabled CONNECT tunnel and
+  accept a server's `ENABLE_PUSH=0`.
+- A local reset during a fragmented field section preserves HPACK state and
+  suppresses delivery. Skipped stream IDs take precedence over header size
+  limits. Request authority, Host and response TE checks now reject invalid
+  field combinations.
 
 ## [0.1.0] - 2026-08-28
 

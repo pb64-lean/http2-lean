@@ -82,6 +82,15 @@ def testPaddingCredit : IO Unit := do
   expect (streamWindow state 1 == 32 && automatic.size == 2)
     "padding-only DATA leaked flow-control credit"
 
+  let last := { padded with header := { padded.header with
+    flags := FrameFlag.combine #[FrameFlag.padded, FrameFlag.endStream] } }
+  let (state, automatic, _) ← requireOk (Connection.processFrame state last)
+  expect (automatic.size == 1 && automatic[0]!.header.streamId == 0 &&
+      (← updateIncrement automatic[0]!) == 5)
+    "final padded DATA should return only the full connection credit"
+  let (_, credit) ← requireOk (Connection.acknowledgeData state 1 2)
+  expect credit.isEmpty "consumption returned stream credit after remote END_STREAM"
+
 def testSettingsRules : IO Unit := do
   let ping ← requireOk (Ping.frame (ByteArray.mk #[0, 1, 2, 3, 4, 5, 6, 7]))
   match Connection.processFrame (Connection.initial .client) ping with
@@ -137,6 +146,31 @@ def testResetHeaderCompressionSynchronization : IO Unit := do
     }
     payload := firstBlock.extract split firstBlock.size
   }
+  -- Reset after the first fragment, when the pending block was originally
+  -- eligible for delivery. Its dynamic entry is needed by the next stream.
+  expect (Hpack.decodeHeaderBlock {} secondBlock).toOption.isNone
+    "the follow-up header block must depend on the discarded block's HPACK entry"
+  let openState := { state with streams := #[{ activeStream with id := 1 }, activeStream] }
+  let (partialState, automatic, events) ← requireOk (Connection.processFrame openState first)
+  expect (automatic.isEmpty && events.isEmpty && partialState.pendingHeaders.isSome)
+    "a fragmented field section was not retained until END_HEADERS"
+  let (resetState, reset?) ← requireOk (Connection.resetStream partialState 1)
+  expect (reset?.any (fun frame => frame.header.frameType == .rstStream &&
+      frame.header.streamId == 1))
+    "resetting a fragmented header stream did not produce RST_STREAM"
+  let (finished, automatic, events) ← requireOk (Connection.processFrame resetState continuation)
+  expect (automatic.isEmpty && events.isEmpty && finished.pendingHeaders.isNone &&
+      (Connection.stream? finished 1).any (fun stream =>
+        stream.phase == .closed && stream.locallyReset && !stream.receivedHeaders))
+    "HEADERS completed after a local reset reached the application or changed stream state"
+  let (_, automatic, events) ← requireOk
+    (Connection.processFrame finished (headerFrame 3 secondBlock))
+  match events.toList with
+  | [.headers 3 decoded false false] =>
+      expect (automatic.isEmpty && decoded == headers)
+        "a mid-block reset lost connection-wide HPACK state"
+  | _ => throw (IO.userError "the HPACK reference after a mid-block reset was not delivered")
+
   let (state, _, firstEvents) ← requireOk (Connection.processFrame state first)
   let (state, _, continuationEvents) ← requireOk
     (Connection.processFrame state continuation)

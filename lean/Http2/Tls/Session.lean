@@ -304,6 +304,9 @@ private structure RecordAckState where
   ackFailure : Option IO.Error := none
   /-- A terminal batch can only be admitted when it is next to submit. -/
   alertOffset? : Option Nat := none
+  /-- One fixed-size close_notify, submitted only after the FIFO is drained.
+  Its slot is separate from the application byte and item budget. -/
+  closeNotify? : Option ByteArray := none
 
 /-- Select the public error and the pending ACKs' outcome in one transition.
 Only an already committed local alert may keep the transport running. -/
@@ -417,7 +420,7 @@ private def failRecordWrites (acknowledgements : Std.Mutex RecordAckState)
       set { state with deadlines }
       return false
     if let some task := state.activeSend? then IO.cancel task
-    set { state with deadlines, activeSend? := none }
+    set { state with deadlines, activeSend? := none, closeNotify? := none }
     return true
   publishRecordAcks acknowledgements
   return stop
@@ -475,7 +478,13 @@ private def submitRecord (control : WriterControl) (write : ByteArray → Async 
 reservation as a committed reply has its own write, conditional on success. -/
 private partial def writerLoop (write : ByteArray → Async Unit)
     (outbound : Std.CloseableChannel ByteArray) (control : WriterControl) : Async Unit := do
-  let some bytes ← await (← outbound.recv) | return
+  let queued ← await (← outbound.recv)
+  let some bytes ← if queued.isSome then pure queued else
+    control.acknowledgements.atomically do
+      let state ← get
+      set { state with closeNotify? := none }
+      return state.closeNotify?
+    | return
   try
     try
       let some (task, alert?) ← submitRecord control write bytes | return
@@ -484,12 +493,12 @@ private partial def writerLoop (write : ByteArray → Async Unit)
         let some (sent, _) ← submitRecord control write alert | return
         Async.ofAsyncTask sent
     finally
-      control.budget.release bytes.size
+      if queued.isSome then control.budget.release bytes.size
     completeRecordWrite control.acknowledgements
   catch error =>
     discard <| control.stop outbound (some error)
     return
-  writerLoop write outbound control
+  if queued.isSome then writerLoop write outbound control
 
 private def startWriterWith (write : ByteArray → Async Unit)
     (outbound : Std.CloseableChannel ByteArray)
@@ -507,11 +516,12 @@ private def startWriter (socket : TCP.Socket.Client)
 
 private def enqueueRecord (writer : RecordWriter) (outbound : Std.CloseableChannel ByteArray)
     (bytes : ByteArray) (alertOffset? : Option Nat := none)
-    (deadline? : Option WriteDeadline := none) : IO Nat := do
-  unless ← writer.budget.reserve bytes.size do
-    let error := IO.userError "TLS writer queue capacity exceeded or writer closed"
-    abortRecordWriter writer outbound (some error)
-    throw error
+    (deadline? : Option WriteDeadline := none) (closeNotify : Bool := false) : IO Nat := do
+  unless closeNotify do
+    unless ← writer.budget.reserve bytes.size do
+      let error := IO.userError "TLS writer queue capacity exceeded or writer closed"
+      abortRecordWriter writer outbound (some error)
+      throw error
   let sequence? : Except IO.Error Nat ← writer.acknowledgements.atomically do
     let state ← get
     match state.failure with
@@ -523,7 +533,8 @@ private def enqueueRecord (writer : RecordWriter) (outbound : Std.CloseableChann
         let deadlines := match deadline? with
           | some deadline => state.deadlines.push (sequence, deadline)
           | none => state.deadlines
-        let next := { state with enqueued := sequence, alertOffset?, deadlines }
+        let closeNotify? := if closeNotify then some bytes else none
+        let next := { state with enqueued := sequence, alertOffset?, deadlines, closeNotify? }
         -- Sealing may have crossed this or an earlier batch's deadline.
         -- Check under the same lock that grants the next sequence.
         if (← next.expiredWrite? sequence).isSome then
@@ -534,26 +545,28 @@ private def enqueueRecord (writer : RecordWriter) (outbound : Std.CloseableChann
   let sequence ← match sequence? with
     | .ok sequence => pure sequence
     | .error error =>
-      writer.budget.release bytes.size
+      unless closeNotify do writer.budget.release bytes.size
       abortRecordWriter writer outbound (some error)
       throw error
-  let sent ← (Std.CloseableChannel.Sync.send outbound bytes).toBaseIO
-  match sent with
-  | .ok () => pure sequence
-  | .error _ =>
+  if closeNotify then
+    -- Sealing and admission share the session lock. Closing wakes an idle
+    -- writer and lets a busy writer consume every previously sealed batch.
+    writer.budget.close
+    if let .ok () ← outbound.close.toBaseIO then return sequence
+  else
+    if let .ok () ← (Std.CloseableChannel.Sync.send outbound bytes).toBaseIO then return sequence
     writer.budget.release bytes.size
-    let error := (← writer.failure?).getD
-      (IO.userError "TLS record writer is closed")
-    abortRecordWriter writer outbound (some error)
-    throw error
+  let error := (← writer.failure?).getD (IO.userError "TLS record writer is closed")
+  abortRecordWriter writer outbound (some error)
+  throw error
 
 /-- The caller has already committed the TLS state that sealed these bytes.
 An admission failure makes that state unusable, even after a key change. -/
 private def enqueueOrTerminate {σ : Type} (writer : RecordWriter)
     (outbound : Std.CloseableChannel ByteArray) (bytes : ByteArray)
-    (terminate : σ → σ) : Std.AtomicT σ IO Nat := do
+    (terminate : σ → σ) (closeNotify : Bool := false) : Std.AtomicT σ IO Nat := do
   try
-    enqueueRecord writer outbound bytes
+    enqueueRecord writer outbound bytes (closeNotify := closeNotify)
   catch error =>
     modify terminate
     throw error
@@ -617,17 +630,22 @@ can fall between any two records, even within a single caller's buffer. -/
 private def enqueueApplication {σ : Type} (mutex : Std.Mutex σ)
     (writer : RecordWriter) (outbound : Std.CloseableChannel ByteArray)
     (bytes : ByteArray) (deadlineMs : Option Nat) (terminate : σ → σ)
-    (writeKeys? : σ → Option Record.TrafficKeys)
+    (localClosed : σ → Bool) (writeKeys? : σ → Option Record.TrafficKeys)
     (rotate : σ → IO (σ × ByteArray))
     (protect : σ → ByteArray → IO (σ × ByteArray)) : IO Nat := do
   mutex.atomically do
+    -- A previously admitted write can expire before its sender installs a
+    -- timer. Its deadline still governs the drain after close_notify.
+    let expired ← writer.acknowledgements.atomically do
+      let state ← get
+      return (← state.expiredWrite? state.enqueued).isSome
+    if expired then
+      modify terminate
+      abortRecordWriter writer outbound (some writeTimeout)
+      throw writeTimeout
+    let alreadyClosed := localClosed (← get)
     try
       checkWriteDeadline deadlineMs
-      -- A stalled transport may still hold an expired write whose caller
-      -- has not yet installed its timer. Reject a later send immediately.
-      writer.acknowledgements.atomically do
-        let state ← get
-        if (← state.expiredWrite? state.enqueued).isSome then throw writeTimeout
       let mut state ← get
       checkApplicationSize writer bytes.size (writeKeys? state)
       let mut wire := ByteArray.empty
@@ -646,6 +664,8 @@ private def enqueueApplication {σ : Type} (mutex : Std.Mutex σ)
         { atMs, terminate := mutex.atomically (modify terminate) : WriteDeadline }
       enqueueRecord writer outbound wire (deadline? := deadline?)
     catch error =>
+      -- A late sender must not revoke a graceful close already draining.
+      if alreadyClosed then throw error
       -- Even a synchronous failure before sealing is fatal to the application
       -- stream. Publish it through the same selector as a failed socket send.
       modify terminate
@@ -878,7 +898,7 @@ def writerStats (session : ClientSession) : BaseIO Http2.WriterStats :=
 private def enqueue (session : ClientSession) (bytes : ByteArray)
     (deadlineMs : Option Nat := none) : IO Nat :=
   enqueueApplication session.state session.writer session.outbound bytes deadlineMs
-    Client.State.terminate (·.writeKeys?)
+    Client.State.terminate (·.localClosed) (·.writeKeys?)
     (fun state => do
       let out ← clientErr (Client.requestKeyUpdate state false)
       pure (out.state, out.wireBytes))
@@ -962,7 +982,7 @@ def ensureNoUnsolicitedApplicationData (session : ClientSession)
   if let some error ← session.writerFailure? then throw error
   if result.isNone then throw (IO.userError "TLS peer closed before HTTP/1 request")
 
-/-- Enqueue a close_notify (best effort). -/
+/-- Stop admission and send close_notify after already sealed writes. -/
 def closeNotify (session : ClientSession) : IO Unit := do
   session.state.atomically do
     let state ← get
@@ -970,7 +990,8 @@ def closeNotify (session : ClientSession) : IO Unit := do
     | .ok output =>
         set output.state
         unless output.wireBytes.isEmpty do
-          discard <| enqueueOrTerminate session.writer session.outbound output.wireBytes Client.State.terminate
+          discard <| enqueueOrTerminate session.writer session.outbound output.wireBytes
+            Client.State.terminate (closeNotify := true)
     | .error _ => pure ()
 
 /-- Wake senders and stop ordinary writes immediately. A local fatal alert
@@ -1079,7 +1100,7 @@ def writerStats (session : ServerSession) : BaseIO Http2.WriterStats :=
 private def enqueue (session : ServerSession) (bytes : ByteArray)
     (deadlineMs : Option Nat := none) : IO Nat :=
   enqueueApplication session.state session.writer session.outbound bytes deadlineMs
-    Server.State.terminate (·.writeKeys?)
+    Server.State.terminate (·.localClosed) (·.writeKeys?)
     (fun state => do
       let out ← serverErr (Server.requestKeyUpdate state false)
       pure (out.state, out.wireBytes))
@@ -1129,6 +1150,7 @@ def recvApp (session : ServerSession) (readSize : UInt64 := 16384)
     (terminateSession session.state Server.State.terminate session.writer session.outbound)
     session.feedInbound readSize stopToken deadlineMs
 
+/-- Stop admission and send close_notify after already sealed writes. -/
 def closeNotify (session : ServerSession) : IO Unit := do
   session.state.atomically do
     let state ← get
@@ -1136,7 +1158,8 @@ def closeNotify (session : ServerSession) : IO Unit := do
     | .ok output =>
         set output.state
         unless output.wireBytes.isEmpty do
-          discard <| enqueueOrTerminate session.writer session.outbound output.wireBytes Server.State.terminate
+          discard <| enqueueOrTerminate session.writer session.outbound output.wireBytes
+            Server.State.terminate (closeNotify := true)
     | .error _ => pure ()
 
 /-- Wake senders and stop ordinary writes immediately. A local fatal alert

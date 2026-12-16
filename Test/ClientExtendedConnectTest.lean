@@ -1,4 +1,8 @@
-import Http2
+module
+
+import all Http2.Client
+import all Http2.WriterBudget
+import Http2.Server
 
 open Std.Async
 
@@ -258,7 +262,218 @@ def testRuntime : IO Unit := do
     Server.shutdown server
     Server.wait server (some 3000)
 
+private def readBytes (peer : TCP.Socket.Client) (size : Nat) : Async ByteArray := do
+  let mut bytes := ByteArray.empty
+  while bytes.size < size do
+    let some chunk ← peer.recv? (size - bytes.size).toUInt64
+      | throw (IO.userError "client closed before the expected frame")
+    bytes := bytes ++ chunk
+  return bytes
+
+private def readFrame (peer : TCP.Socket.Client) (kind : FrameType) (id : Nat) : IO Frame :=
+  Async.block <| Async.race (do
+    let header ← requireOk <| Frame.decodeHeader (← readBytes peer frameHeaderSize)
+    expect (header.frameType == kind && header.streamId == id)
+      s!"expected {repr kind} on stream {id}, got {repr header}"
+    return { header, payload := ← readBytes peer header.length })
+    (do
+      Std.Async.sleep (Std.Time.Millisecond.Offset.ofNat 3000)
+      throw (IO.userError s!"timed out waiting for {repr kind} on stream {id}"))
+
+private def fieldsFrame (id : Nat) (fields : Headers) (endStream := false) : IO Frame := do
+  let (payload, _) ← requireOk <| Hpack.encodeHeaderBlock {} fields
+  let flags := if endStream then FrameFlag.combine #[FrameFlag.endHeaders, FrameFlag.endStream]
+    else FrameFlag.endHeaders
+  return { header := { streamId := id, frameType := .headers, flags, length := payload.size }, payload }
+
+private def awaitWaiters (connection : Client.Connection) (count : Nat) : IO Unit := do
+  for _ in [:3000] do
+    let waiting ← connection.wakeup.state.atomically do pure (← get).consumers.toArray.size
+    if waiting == count then return
+    IO.sleep 1
+  throw (IO.userError s!"expected {count} sleeping client waiters")
+
+/-- Hold admission during SETTINGS processing. New capabilities must remain
+invisible until ACK admission, even to a caller that did not wait for a wakeup. -/
+private def enableConnect (connection : Client.Connection) : IO Unit := do
+  let settings ← requireOk <| Settings.frame #[
+    { id := .enableConnectProtocol, value := 1 }, { id := .maxConcurrentStreams, value := 1 }]
+  let ack ← requireOk <| Settings.frame #[] true
+  let bytes ← requireOk <| Frame.encodeBatch #[settings, ack]
+  let reader : AsyncTask Bool ← connection.writerBudget.state.atomically do
+    let task ← IO.asTask (prio := .dedicated) (Client.processInboundChunk connection bytes)
+    for _ in [:3000] do
+      let available ← connection.state.tryAtomically do pure (← get).protocol.receivedSettings
+      if available.isNone then return task
+      expect (available == some false) "published CONNECT capability before queuing SETTINGS ACK"
+      IO.sleep 1
+    throw (IO.userError "reader never reached SETTINGS ACK admission")
+  expect (← reader.block) "reader failed on initial peer SETTINGS"
+
+private def withWirePeer (test : Client.Connection → TCP.Socket.Client → IO Unit)
+    (writerLimits : WriterLimits := {}) : IO Unit := do
+  let listener ← TCP.Socket.Server.mk
+  listener.bind (Server.loopback 0)
+  listener.listen 1
+  let accepted ← Async.toIO listener.accept
+  let connection ← Client.connect { address := ← listener.getSockName, writerLimits }
+  let peer ← accepted.block
+  try
+    expectEq (← (readBytes peer connectionPreface.size).block) connectionPreface "wrong client preface"
+    let initial ← readFrame peer .settings 0
+    expect (!Settings.isAck initial) "client skipped its initial SETTINGS"
+    test connection peer
+  finally
+    (Client.close connection).block
+    try peer.shutdown.block catch _ => pure ()
+
+private def testAckAdmissionFailure : IO Unit :=
+  withWirePeer fun connection _ => do
+    let opening ← Async.toIO (connection.openExtendedConnect request)
+    awaitWaiters connection 1
+    connection.writerBudget.close
+    let settings ← requireOk (Settings.frame #[{ id := .enableConnectProtocol, value := 1 }])
+    let wire ← requireOk (Frame.encode settings)
+    expect (!(← Client.processInboundChunk connection wire)) "reader ignored failed ACK admission"
+    expectErrorCode (← connection.peerExtendedConnectEnabled.block) .internalError
+      "CONNECT capability became available without an ACK"
+    expectErrorCode (← opening.block) .internalError "opener survived failed SETTINGS ACK"
+    expectEq (← Client.TestSupport.activeTunnelCount connection) 0 "failed ACK left a tunnel"
+
+private def awaitWriterIdle (connection : Client.Connection) : IO Unit := do
+  for _ in [:3000] do
+    if (← connection.writerStats).items == 0 then return
+    IO.sleep 1
+  throw (IO.userError "client writer did not release its slot")
+
+private def testFailedEndStreamAdmission : IO Unit :=
+  withWirePeer (writerLimits := { maxItems := 1 }) fun connection peer => do
+    awaitWriterIdle connection
+    enableConnect connection
+    discard <| readFrame peer .settings 0
+    awaitWriterIdle connection
+    let opening ← Async.toIO (connection.openExtendedConnect request)
+    discard <| readFrame peer .headers 1
+    let ok ← fieldsFrame 1 (Headers.singleton ":status" "200")
+    (peer.send (← requireOk (Frame.encode ok))).block
+    let .accepted _ tunnel ← requireOk (← opening.block)
+      | throw (IO.userError "expected accepted CONNECT")
+    let pending ← Async.toIO tunnel.wait
+    awaitWaiters connection 1
+    -- Reserve the sole slot directly so socket timing cannot free it before END_STREAM.
+    awaitWriterIdle connection
+    expect (← connection.writerBudget.reserve 1) "could not occupy the client writer"
+    let first ← try tunnel.closeSend.block finally connection.writerBudget.release 1
+    expectErrorCode first .enhanceYourCalm "closeSend did not report writer saturation"
+    expect (← awaitBackgroundRetirement connection) "writer failure did not retire the reader"
+    expectErrorCode (← pending.block) .enhanceYourCalm "pending wait lost the admission error"
+    expectErrorCode (← tunnel.wait.block) .enhanceYourCalm "later wait lost the admission error"
+    expectErrorCode (← tunnel.closeSend.block) .enhanceYourCalm "repeated closeSend lost the admission error"
+    expectEq (← connection.writerStats).rejected 1 "retried rejected END_STREAM"
+
+/-- Exercise real client writes with a silent peer. Hand a batch to the reader
+in one call when a particular TCP segmentation is required. -/
+private def testOpeningOrder : IO Unit :=
+  withWirePeer fun connection peer => do
+    let first ← Async.toIO (connection.openExtendedConnect request)
+    awaitWaiters connection 1
+    enableConnect connection
+    let ack ← readFrame peer .settings 0
+    expect (Settings.isAck ack && ack.payload.isEmpty) "CONNECT preceded SETTINGS ACK"
+    discard <| readFrame peer .headers 1
+
+    let second ← Async.toIO (connection.openExtendedConnect request)
+    awaitWaiters connection 2
+    expectEq (← Client.TestSupport.activeTunnelCount connection) 1 "stream limit was not enforced"
+    let denied ← fieldsFrame 1 (Headers.singleton ":status" "403") true
+    (peer.send (← requireOk (Frame.encode denied))).block
+    let reset ← readFrame peer .rstStream 1
+    expectEq (← requireOk (RstStream.decode reset)) ErrorCode.cancel "missing rejection cleanup"
+    -- The peer sends nothing else until the second opener wakes.
+    discard <| readFrame peer .headers 3
+    let .rejected rejection ← requireOk (← first.block)
+      | throw (IO.userError "first CONNECT unexpectedly accepted")
+    expectEq rejection.status 403 "lost the rejected CONNECT status"
+
+    let denied ← fieldsFrame 3 (Headers.singleton ":status" "403")
+    let trailers ← fieldsFrame 3 (Headers.singleton "x-trailer" "done") true
+    let batch ← requireOk (Frame.encodeBatch #[denied, trailers])
+    expect (← Client.processInboundChunk connection batch) "rejection trailers closed connection"
+    let .rejected response ← requireOk (← second.block)
+      | throw (IO.userError "rejection with trailers was accepted")
+    expectEq response.status 403 "trailers overwrote the rejected CONNECT status"
+    discard <| readFrame peer .rstStream 3
+
+    let third ← Async.toIO (connection.openExtendedConnect request)
+    discard <| readFrame peer .headers 5
+    let ok ← fieldsFrame 5 (Headers.singleton ":status" "200")
+    let payload := "before reset".toUTF8
+    let data : Frame := {
+      header := { streamId := 5, frameType := .data, length := payload.size }, payload }
+    let reset ← requireOk (RstStream.frame 5 .cancel)
+    let batch ← requireOk (Frame.encodeBatch #[ok, data, reset])
+    expect (← Client.processInboundChunk connection batch) "coalesced reset closed connection"
+    let .accepted response tunnel ← requireOk (← third.block)
+      | throw (IO.userError "successful CONNECT with DATA before reset was rejected")
+    expectEq response.status 200 "missing successful CONNECT status"
+    expectEq (← Client.TestSupport.activeTunnelCount connection) 0 "reset retained a tunnel"
+    expectErrorCode (← tunnel.wait.block) .cancel "lost the reset during opening"
+    expectEq (← requireOk (← tunnel.recv?.block)) (some payload) "reset discarded preceding DATA"
+    expectErrorCode (← tunnel.recv?.block) .cancel "missing reset after buffered DATA"
+    let credit ← readFrame peer .windowUpdate 0
+    expectEq (← requireOk (WindowUpdate.decode credit)) payload.size "incorrect connection credit"
+
+private def testTunnelRetirement : IO Unit := do
+  let payload := "retained after pruning".toUTF8
+  let serve : ExtendedConnect.Handler := fun incoming =>
+    if incoming.path == "/buffer" then pure (.accept {
+      run := fun tunnel => do
+        requireOk (← tunnel.send payload)
+        requireOk (← tunnel.closeSend)
+        drain tunnel
+    }) else handler incoming
+  let server ← Server.serveExtendedConnect serve { address := Server.loopback 0 }
+  try
+    let connection ← Client.connect { address := server.localAddress }
+    try
+      let (_, buffered) ← openTunnel connection "/buffer"
+      for _ in [:3000] do
+        let ended ← connection.state.atomically do
+          pure ((Connection.stream? (← get).protocol 1).any (·.phase == .halfClosedRemote))
+        if ended then break
+        IO.sleep 1
+      expect (← connection.state.atomically do
+        pure ((Connection.stream? (← get).protocol 1).any (·.phase == .halfClosedRemote)))
+        "peer did not half-close before client closeSend"
+      requireOk (← buffered.closeSend.block)
+      requireOk (← buffered.closeSend.block)
+      expectEq (← Client.TestSupport.activeTunnelCount connection) 0
+        "successful completion required wait to release client ownership"
+      let mut cancelled := #[]
+      for _ in [:256] do
+        let (_, tunnel) ← openTunnel connection
+        tunnel.cancel.block
+        cancelled := cancelled.push tunnel
+      expectEq (← Client.TestSupport.activeTunnelCount connection) 0
+        "256 cancellations without wait retained client tunnel records"
+      let protocol ← connection.state.atomically do pure (← get).protocol
+      expect (Connection.stream? protocol 1).isNone "client fixture did not prune stream 1"
+      requireOk (← buffered.wait.block)
+      expectEq (← requireOk (← buffered.recv?.block)) (some payload) "pruning lost client DATA"
+      expectEq (← requireOk (← buffered.recv?.block)) none "pruned tunnel lost EOF"
+      for tunnel in cancelled do
+        expectErrorCode (← tunnel.wait.block) .cancel "reaped tunnel lost local cancellation"
+    finally
+      (Client.close connection).block
+  finally
+    Server.shutdown server
+    Server.wait server (some 3000)
+
 def run : IO Unit := do
+  testOpeningOrder
+  testAckAdmissionFailure
+  testFailedEndStreamAdmission
+  testTunnelRetirement
   testCapabilityDisabled
   testPeerClosureRetiresClient
   testRuntime
@@ -266,5 +481,5 @@ def run : IO Unit := do
 
 end Http2.ClientExtendedConnectTest
 
-def main : IO Unit :=
+public def main : IO Unit :=
   Http2.ClientExtendedConnectTest.run

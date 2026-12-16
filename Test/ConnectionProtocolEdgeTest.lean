@@ -276,6 +276,94 @@ private def testHeaderListLimitOnResetStreams : IO Unit := do
         "discarded oversized headers did not advance the HPACK decoder"
   | _ => fail "headers after an oversized discarded block were not delivered"
 
+private def testConnectAuthorityHostAndTE : IO Unit := do
+  let ordinary := (Headers.singleton ":method" "CONNECT").insert ":authority" "example.test"
+  let mismatch := (validRequest).insert "host" "other.test"
+  let matching := (validRequest).insert "host" "example.test"
+  let overrideValue (fields : Headers) (name wireValue : String) : Headers :=
+    fields.map fun header =>
+      if header.name == name then { header with valueOctets? := some wireValue.toUTF8 }
+      else header
+  let connect := (Headers.singleton ":method" "CONNECT").insert ":authority" "example.test:443"
+  for fields in #[ordinary, mismatch, overrideValue matching "host" "other.test",
+      overrideValue matching ":authority" "other.test",
+      overrideValue connect ":authority" "example.test"] do
+    let error ← requireError (Connection.openStream (readyState .client) fields)
+      "an invalid CONNECT authority or mismatched Host was sent"
+    expect (error.scope == .localInput && error.code == .protocolError)
+      "invalid outbound authority used the wrong error scope or code"
+    let (block, _) ← requireOk <| Hpack.encodeHeaderBlock {} fields
+    let (_, automatic, events) ← requireOk <|
+      Connection.processFrame (readyState .server) (headersFrame 1 block)
+    expectStreamError automatic events 1 .protocolError
+
+  let hostOnly : Headers := matching.filter (·.name != ":authority")
+  let _ ← requireOk <| Connection.openStream (readyState .client) hostOnly
+  let duplicate := hostOnly.push {
+    name := "host", value := "example.test", valueOctets? := some "EXAMPLE.TEST".toUTF8
+  }
+  for fields in #[overrideValue hostOnly "host" "bad host", duplicate,
+      hostOnly.insert "host" "other.test"] do
+    let error ← requireError (Connection.openStream (readyState .client) fields)
+      "a request without :authority sent an inconsistent Host"
+    expect (error.scope == .localInput && error.code == .protocolError)
+      "an inconsistent Host without :authority used the wrong error scope or code"
+
+  let ftp (host : String) := Headers.empty
+    |>.insert ":method" "GET" |>.insert ":scheme" "ftp"
+    |>.insert ":path" "/" |>.insert ":authority" host |>.insert "host" host
+  for host in #["example.test", "a%2Db.test:21", "[2001:db8::1]:21", "[v1.a:b]"] do
+    discard <| requireOk <| Connection.openStream (readyState .client) (ftp host)
+  let withoutAuthority : Headers := (validRequest).filter (·.name != ":authority")
+  let emptyHost := withoutAuthority.insert "host" ""
+  let portOnly := withoutAuthority.insert "host" ":443"
+  for fields in #[ftp "bad/path", ftp "user@example.test", ftp "example.test:xyz",
+      ftp "bad%2", ftp "[not-an-ip]", ftp "[v1.]", ftp "2001:db8::1", ftp "a:80:21",
+      portOnly.insert "host" "", emptyHost, portOnly, withoutAuthority.insert "host" "a:xyz",
+      matching.insert "host" "example.test", hostOnly.insert "host" "example.test",
+      overrideValue ((validRequest).insert "te" "trailers") "te" "gzip"] do
+    let error ← requireError (Connection.openStream (readyState .client) fields)
+      s!"an invalid Host or TE was sent in {repr fields}"
+    expect (error.scope == .localInput && error.code == .protocolError)
+      "invalid request fields used the wrong outbound error scope or code"
+    let (block, _) ← requireOk <| Hpack.encodeHeaderBlock {} fields
+    let (_, automatic, events) ← requireOk <|
+      Connection.processFrame (readyState .server) (headersFrame 1 block)
+    expectStreamError automatic events 1 .protocolError
+
+  let length := overrideValue ((validRequest).insert "content-length" "0") "content-length" "1"
+  let _ ← requireError (Connection.openStream (readyState .client) length)
+    "a request sent a different Content-Length from the one used for body accounting"
+
+  let fields := (validRequest).insert "host" "EXAMPLE.TEST:443" |>.insert "te" "trailers"
+  let (client, _, frames) ← requireOk <| Connection.openStream (readyState .client) fields
+  let (server, automatic, events) ← requireOk <|
+    Connection.processFrame (readyState .server) frames[0]!
+  expect (automatic.isEmpty && events.size == 1)
+    "matching Host and request TE were rejected"
+  let invalid := (Headers.singleton ":status" "200").insert "te" "trailers"
+  let error ← requireError (Connection.sendHeaders server 1 invalid)
+    "an outbound response carried TE"
+  expect (error.scope == .localInput && error.code == .protocolError)
+    "response TE used the wrong outbound error scope or code"
+  let (block, _) ← requireOk <| Hpack.encodeHeaderBlock {} invalid
+  let (_, automatic, events) ← requireOk <|
+    Connection.processFrame client (headersFrame 1 block)
+  expectStreamError automatic events 1 .protocolError
+
+  let (server, frames) ← requireOk <|
+    Connection.sendHeaders server 1 (Headers.singleton ":status" "200")
+  let (client, _, _) ← requireOk <| Connection.processFrame client frames[0]!
+  let trailers := Headers.singleton "te" "trailers"
+  let error ← requireError (Connection.sendHeaders server 1 trailers true)
+    "outbound response trailers carried TE"
+  expect (error.scope == .localInput && error.code == .protocolError)
+    "response trailer TE used the wrong outbound error scope or code"
+  let (block, _) ← requireOk <| Hpack.encodeHeaderBlock server.hpackEncode trailers
+  let (_, automatic, events) ← requireOk <|
+    Connection.processFrame client (headersFrame 1 block true)
+  expectStreamError automatic events 1 .protocolError
+
 private def testOutboundFieldValidationAndResponseState : IO Unit := do
   let invalid : Headers := (validRequest).push { name := "X-Bad", value := "value" }
   let error ← requireError (Connection.openStream (readyState .client) invalid)
@@ -325,5 +413,6 @@ def main : IO Unit := do
   testInformationalAndTrailerSequence
   testMalformedFieldSections
   testHeaderListLimitOnResetStreams
+  testConnectAuthorityHostAndTE
   testOutboundFieldValidationAndResponseState
   IO.println "HTTP/2 connection protocol edge tests passed"

@@ -347,24 +347,24 @@ private def peerStreamForHeaders (state : State) (streamId : Nat) :
         pure (state, stream, false, none)
       else if stream.locallyReset then
         pure (state, stream, true, none)
+      else if stream.phase == .closed then
+        throw (Error.connection .protocolError "HEADERS arrived on a closed stream")
       else
         pure (state, stream, false, some <|
           Error.stream streamId .streamClosed "HEADERS arrived on a remotely closed stream")
   | none =>
       if !streamIdIsIdle state streamId then
+        -- Reusing a skipped peer ID is a connection error regardless of
+        -- whether the field section also violates a stream-level limit.
+        if state.role.isPeerStreamId streamId then
+          throw (Error.connection .protocolError
+            "peer reused an implicitly closed stream identifier")
         let stream : Stream := {
           id := streamId
           phase := .closed
           inboundWindow := state.peerKnownLocalSettings.initialWindowSize
           outboundWindow := state.peerSettings.initialWindowSize
         }
-        if state.role.isPeerStreamId streamId then
-          -- Opening a higher peer stream proves that the peer knows every
-          -- skipped lower identifier is closed. Decompress the field block,
-          -- then reject an attempt to open such an identifier again.
-          return (state, stream, false, some <|
-            Error.connection .protocolError
-              "peer reused an implicitly closed stream identifier")
         let state := insertStream state stream
         return (state, stream, false, some <|
           Error.stream streamId .streamClosed "HEADERS arrived on a closed stream")
@@ -462,6 +462,8 @@ private def validateFieldSectionSyntax (streamId : Nat) (headers : Headers)
     unless Header.validFieldValue header do
       throw (malformedFields streamId s!"invalid HTTP/2 field value for {header.name}")
     if header.name.startsWith ":" then
+      unless header.nameOctets?.isNone do
+        throw (malformedFields streamId s!"invalid HTTP/2 pseudo-header octets for {header.name}")
       if seenOrdinary then
         throw (malformedFields streamId
           s!"HTTP/2 pseudo-header {header.name} appeared after an ordinary field")
@@ -477,8 +479,11 @@ private def validateFieldSectionSyntax (streamId : Nat) (headers : Headers)
       if connectionSpecificField header.name then
         throw (malformedFields streamId
           s!"HTTP/2 connection-specific field is forbidden: {header.name}")
-      if header.name == "te" && header.value.toLower != "trailers" then
-        throw (malformedFields streamId "HTTP/2 TE field value must be trailers")
+      unless header.validTE (allowedPseudoFields.contains ":method") do
+        throw (malformedFields streamId "HTTP/2 permits TE only as trailers in a request")
+  unless RequestTarget.validHostFields headers ((headers.get? ":scheme").getD "")
+      (headers.get? ":authority") do
+    throw (malformedFields streamId "invalid, duplicate, or inconsistent HTTP/2 Host")
 
 private def validateTrailerFields (streamId : Nat) (headers : Headers) : Except Error Unit := do
   validateFieldSectionSyntax streamId headers #[]
@@ -504,8 +509,8 @@ private def validateRequestFields (connectProtocolEnabled : Bool) (streamId : Na
   if protocols.isEmpty then
     if method == "CONNECT" then
       let authority ← requiredPseudoField streamId headers ":authority"
-      unless RequestTarget.validAuthority "https" authority do
-        throw (malformedFields streamId "CONNECT :authority is invalid or contains userinfo")
+      unless RequestTarget.validConnectAuthority authority do
+        throw (malformedFields streamId "CONNECT :authority requires a host and port")
       unless (headers.getAll ":scheme").isEmpty && (headers.getAll ":path").isEmpty do
         throw (malformedFields streamId "CONNECT must omit :scheme and :path")
     else
@@ -516,8 +521,7 @@ private def validateRequestFields (connectProtocolEnabled : Bool) (streamId : Na
       if scheme.toLower == "http" || scheme.toLower == "https" then
         if let some authority := headers.get? ":authority" then
           unless RequestTarget.validAuthority scheme authority do
-            throw (malformedFields streamId
-              "HTTP/2 :authority must not contain userinfo for http or https")
+            throw (malformedFields streamId "invalid HTTP/2 :authority")
   else
     unless method == "CONNECT" do
       throw (malformedFields streamId "the :protocol pseudo-header requires :method CONNECT")
@@ -536,8 +540,7 @@ private def validateRequestFields (connectProtocolEnabled : Bool) (streamId : Na
     unless RequestTarget.valid method scheme path do
       throw (malformedFields streamId "extended CONNECT request target is invalid")
     unless RequestTarget.validAuthority scheme authority do
-      throw (malformedFields streamId
-        "extended CONNECT :authority must not contain userinfo for http or https")
+      throw (malformedFields streamId "invalid extended CONNECT :authority")
 
 private def parseStatus? (value : String) : Option Nat := do
   if value.utf8ByteSize != 3 then none else pure ()
@@ -812,7 +815,7 @@ private def processData (state : State) (frame : Frame) : Except Error (State ×
     phase := if endStream then stream.phase.closeRemote else stream.phase
   }
   let mut automatic ← connectionDataCredit consumed
-  if paddingCredit > 0 then
+  if paddingCredit > 0 && stream.phase.remoteOpen then
     automatic := automatic.push (← WindowUpdate.frame frame.header.streamId paddingCredit)
   let state := replaceStream state stream
   pure (state, automatic, #[.data frame.header.streamId payload endStream])
@@ -857,9 +860,9 @@ private def processSettings (state : State) (frame : Frame) : Except Error (Stat
     let mut updated := state
     let mut peer := updated.peerSettings
     for setting in values do
-      if updated.role == .client && setting.id == .enablePush then
+      if updated.role == .client && setting.id == .enablePush && setting.value != 0 then
         throw (Error.connection .protocolError
-          "a server endpoint must not send SETTINGS_ENABLE_PUSH")
+          "a server endpoint may only send SETTINGS_ENABLE_PUSH with value zero")
       let oldWindow := peer.initialWindowSize
       let oldHeaderTableSize := peer.headerTableSize
       peer ← peer.apply setting
@@ -968,6 +971,20 @@ structure ProcessBytesResult where
   events : Array Event := #[]
   error? : Option Error := none
 
+private def processDecodedFrame (result : ProcessBytesResult) (frame : Frame) :
+    ProcessBytesResult × Option Error :=
+  let transition := match processFrame result.state frame with
+    | .error error@{ scope := .stream streamId, .. } => failStream result.state streamId error
+    | other => other
+  match transition with
+  | .error error => (result, some error)
+  | .ok (state, automatic, emitted) =>
+      ({
+        state
+        outbound := result.outbound ++ automatic
+        events := result.events ++ emitted
+      }, none)
+
 /-- Decode a byte chunk, preserving incomplete input and all successful
 per-frame transitions that precede a failing frame. -/
 def processBytes (state : State) (bytes : ByteArray) : Except Error ProcessBytesResult := do
@@ -989,30 +1006,10 @@ def processBytes (state : State) (bytes : ByteArray) : Except Error ProcessBytes
           prefaceReceived := true
           prefaceBuffer := ByteArray.empty
         }, buffered.extract connectionPreface.size buffered.size)
-  let decoded ← Frame.decodeChunkBounded state.decoder bytes
-    state.peerKnownLocalSettings.maxFrameSize
-  let mut state := { state with decoder := { decoded.state with frames := #[] } }
-  let mut outbound := #[]
-  let mut events := #[]
-  let mut error? : Option Error := none
-  for frame in decoded.state.frames do
-    if error?.isNone then
-      match processFrame state frame with
-      | .ok (next, automatic, emitted) =>
-          state := next
-          outbound := outbound ++ automatic
-          events := events ++ emitted
-      | .error error =>
-          match error.scope with
-          | .stream streamId =>
-              let (next, automatic, emitted) ← failStream state streamId error
-              state := next
-              outbound := outbound ++ automatic
-              events := events ++ emitted
-          | .localInput | .connection => error? := some error
-  if error?.isNone then
-    error? := decoded.error?
-  pure { state, outbound, events, error? }
+  let initial : ProcessBytesResult := { state := { state with decoder := {} } }
+  let (result, decoder, error?) := Frame.foldChunkBounded state.decoder bytes initial
+    (fun acc => acc.state.peerKnownLocalSettings.maxFrameSize) processDecodedFrame
+  pure { result with state := { result.state with decoder }, error? }
 
 private def headerFrames (streamId : Nat) (block : ByteArray) (maxSize : Nat)
     (endStream : Bool) : Array Frame :=
@@ -1172,17 +1169,20 @@ def sendData (state : State) (streamId : Nat) (bytes : ByteArray)
 
 Connection-level credit and DATA padding credit are restored automatically by
 `processFrame`; callers pass only payload bytes removed from their bounded
-application queue. -/
+application queue. Once the remote side has closed, even a pruned stream
+can have queued bytes, but it needs no further stream credit. -/
 def acknowledgeData (state : State) (streamId amount : Nat) :
     Except Error (State × Array Frame) := do
   if amount == 0 then return (state, #[])
   let some stream := findStream? state streamId
-    | throw (Error.stream streamId .streamClosed "cannot credit an idle stream")
+    | if streamId == 0 || streamIdIsIdle state streamId then
+        throw (Error.stream streamId .streamClosed "cannot credit an idle stream")
+      else return (state, #[])
+  unless stream.phase.remoteOpen do
+    return (state, #[])
   let nextWindow := stream.inboundWindow + Int.ofNat amount
   if nextWindow > Int.ofNat maximumWindowSize then
     throw (Error.stream streamId .flowControlError "stream receive window overflowed")
-  unless stream.phase.remoteOpen do
-    return (state, #[])
   let streamUpdate ← WindowUpdate.frame streamId amount
   let stream := { stream with inboundWindow := nextWindow }
   pure (replaceStream state stream, #[streamUpdate])
@@ -1197,6 +1197,12 @@ def resetStream (state : State) (streamId : Nat) (code : ErrorCode := .cancel) :
     pure (state, none)
   else
     let frame ← RstStream.frame streamId code
-    pure (replaceStream state { stream with phase := .closed, locallyReset := true }, some frame)
+    -- Keep collecting any in-flight field block for HPACK, even if this
+    -- stream record is pruned before the final CONTINUATION.
+    let pendingHeaders := state.pendingHeaders.map fun pending =>
+      if pending.streamId == streamId then { pending with discard := true } else pending
+    let state := replaceStream { state with pendingHeaders }
+      { stream with phase := .closed, locallyReset := true }
+    pure (state, some frame)
 
 end Http2.Connection

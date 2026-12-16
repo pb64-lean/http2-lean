@@ -148,6 +148,55 @@ private def registeredSend (writer : RecordWriter) : IO (AsyncTask Unit) := do
     IO.sleep 1
   throw (IO.userError "missing active TLS send")
 
+/-- Hold A in the transport and B in the FIFO, filling both limits exactly.
+Closing must preserve both acknowledgements and the next TLS sequence. -/
+private def testCloseWithFullQueue : IO Unit := do
+  let release : IO.Promise Unit ← IO.Promise.new
+  let fromClient ← IO.mkRef (Array.empty : Array ByteArray)
+  let fromServer ← IO.mkRef (Array.empty : Array ByteArray)
+  let write (wire : IO.Ref (Array ByteArray)) (bytes : ByteArray) : Async Unit := do
+    Async.ofPurePromise (pure release)
+    wire.modify (·.push bytes)
+  let limit := 2 * (1 + 22) -- Two one-byte payloads with TLS record overhead.
+  let (client, server) ← sessions (write fromClient) (write fromServer)
+    (limits := { maxItems := 2, maxBytes := limit })
+  try
+    let ca ← Async.toIO (client.sendAcknowledged "A".toUTF8)
+    let sa ← Async.toIO (server.sendAcknowledged "A".toUTF8)
+    discard <| registeredSend client.writer
+    discard <| registeredSend server.writer
+    let cb ← Async.toIO (client.sendAcknowledged "B".toUTF8)
+    let sb ← Async.toIO (server.sendAcknowledged "B".toUTF8)
+    client.closeNotify
+    server.closeNotify
+    for stats in [← client.writerStats, ← server.writerStats] do
+      check (stats.closed && stats.items == 2 && stats.bytes == limit && stats.rejected == 0)
+        "close_notify evicted or rejected a full TLS queue"
+    expectError (client.send "C".toUTF8) s!"TLS client: {Client.Error.connectionClosed}"
+    expectError (server.send "C".toUTF8) s!"TLS server: {Server.Error.connectionClosed}"
+    release.resolve ()
+    client.close.block
+    let retirement ← Async.toIO server.retireOwned
+    for task in [ca, cb, sa, sb, retirement] do
+      check (← (waitTaskWithin task 2000).block) "graceful TLS drain stranded a sender or writer"
+      task.block
+    for stats in [← client.writerStats, ← server.writerStats] do
+      check (stats.items == 0 && stats.bytes == 0 && stats.peakItems == 2 && stats.peakBytes == limit)
+        "graceful TLS drain failed to settle the writer budget"
+    let verify (wire : Array ByteArray) (feed : ByteArray → IO (Option ByteArray))
+        (peerClosed : IO Bool) : IO Unit := do
+      let #[a, b, close] := wire | throw (IO.userError "expected A, B and one TLS close_notify")
+      check ((← feed a) == some "A".toUTF8 && (← feed b) == some "B".toUTF8)
+        "graceful TLS drain lost or reordered application data"
+      check (!(← peerClosed) && (← feed close).isNone && (← peerClosed))
+        "peer did not authenticate close_notify after both writes"
+    verify (← fromClient.get) server.feedInbound server.peerClosed
+    verify (← fromServer.get) client.feedInbound client.peerClosed
+  finally
+    release.resolve ()
+    client.close.block
+    server.close.block
+
 private def checkAbort (server : ServerSession) (pending : RecordAckState) (count : Nat := 2) :
     IO Unit := do
   check (pending.waiters.size == count) "missing pending TLS writes"
@@ -307,6 +356,38 @@ private def testLateWriteCompletion (alreadyQueued : Bool) : IO Unit := do
     client.close.block
     server.close.block
 
+/-- Delay the timed sender's ACK wait through close_notify. A later send
+must still abort the stalled transport and wake untimed ACK waiters. -/
+private def testWriteDeadlineDuringClose : IO Unit := do
+  let release : IO.Promise Unit ← IO.Promise.new
+  let (client, server) ← sessions (fun _ => do
+    Async.ofPurePromise (pure release)
+    check (← IO.checkCanceled) "expired TLS transport was not cancelled") (fun _ => pure ())
+  try
+    let deadline := (← IO.monoMsNow) + 100
+    let first ← client.enqueue "stalled".toUTF8 (some deadline)
+    let transport ← registeredSend client.writer
+    let pending ← Async.toIO (awaitRecordWrite client.writer first)
+    let queued ← Async.toIO (client.sendAcknowledged "queued".toUTF8)
+    client.closeNotify
+    check (← client.state.atomically get).localClosed "TLS close_notify did not begin"
+    waitUntil deadline
+    let error := "TLS record write timed out"
+    expectError (client.send "late".toUTF8) error
+    for ack in [pending, queued] do
+      check (← (waitTaskWithin ack 2000).block) "expired TLS drain stranded an ACK"
+      expectError ack.block error
+    check ((← client.state.atomically get).fatalClosed && (← client.writerFailure?).map toString == some error)
+      "expired TLS drain did not publish a fatal timeout"
+    release.resolve ()
+    for task in [transport, client.writer.task] do
+      check (← (waitTaskWithin task 2000).block) "expired TLS drain stranded the writer"
+      task.block
+  finally
+    release.resolve ()
+    client.close.block
+    server.close.block
+
 /-- The first caller has not started waiting for its ACK. Its deadline
 passes inside the second write's seal, after the initial deadline check. -/
 private def testExpiryDuringSeal : IO Unit := do
@@ -318,7 +399,7 @@ private def testExpiryDuringSeal : IO Unit := do
     let first ← client.enqueue "first".toUTF8 (some deadline)
     let sealed ← IO.mkRef false
     let second := enqueueApplication client.state client.writer client.outbound
-      "second".toUTF8 none Client.State.terminate (·.writeKeys?)
+      "second".toUTF8 none Client.State.terminate (·.localClosed) (·.writeKeys?)
       (fun _ => throw (IO.userError "unexpected key rotation"))
       (fun state chunk => do
         let output ← IO.ofExcept (Client.sealApplication state chunk)
@@ -816,6 +897,7 @@ public def main : IO Unit := do
   testRekey false
   testOversized
   testCompletedBeforeFailure
+  testCloseWithFullQueue
   testConcurrentRecordAcks true
   testConcurrentRecordAcks false
   for timing in [AbortTiming.onCompletion, .beforePublication, .afterPublication,
@@ -824,6 +906,7 @@ public def main : IO Unit := do
   testWriteDeadline
   testLateWriteCompletion false
   testLateWriteCompletion true
+  testWriteDeadlineDuringClose
   testExpiryDuringSeal
   for scenario in [AckScenario.onTime, .late, .bothLateInOrder, .bothLateReversed] do
     testDelayedAck scenario

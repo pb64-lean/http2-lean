@@ -177,6 +177,372 @@ def testMalformedRequestIsStreamScoped : IO Unit := do
     Server.wait server (some 3000)
   expect (← Server.isClosed server) "server retained work after stream-error shutdown"
 
+/-- Run a real managed CONNECT and capture everything admitted to the server
+FIFO. Wait for handler retirement before inspecting the final protocol state. -/
+private def exerciseConnect (handler : ExtendedConnect.Handler) (settings : Array Setting)
+    (extra : Array Frame)
+    (check : Server.ConnectionContext → Server.Applications → IO Unit)
+    (write : ByteArray → Async Unit := fun _ => pure ()) (limits : WriterLimits := {}) :
+    IO (Connection.State × Array Frame) := do
+  let applications : Server.Applications := { extendedConnect := some handler }
+  let state ← Std.Mutex.new (Server.newManagedState {} applications)
+  let stopToken ← Std.CancellationToken.new
+  let output ← IO.mkRef ByteArray.empty
+  let wire ← Server.startWire (fun bytes => do write bytes; output.modify (· ++ bytes))
+    limits stopToken (fun _ => pure ())
+  let context : Server.ConnectionContext := { state, wire, stopToken }
+  try
+    let fields ← requireOk <| ExtendedConnect.encodeRequest {
+      protocol := "websocket", scheme := "http", authority := "localhost", path := "/"
+    }
+    let (block, _) ← requireOk (Hpack.encodeHeaderBlock {} fields)
+    let request : Frame := {
+      header := { length := block.size, frameType := .headers,
+                  flags := FrameFlag.endHeaders, streamId := 1 }
+      payload := block
+    }
+    let init ← requireOk <| Settings.frame settings
+    let ack ← requireOk <| Settings.frame #[] true
+    let frames ← requireOk (Frame.encodeBatch (#[init, ack, request] ++ extra))
+    requireOk (← Server.processPlaintext context applications (connectionPreface ++ frames))
+    check context applications
+    for _ in [:3000] do
+      if ← state.atomically do pure (← get).tunnels.isEmpty then break
+      IO.sleep 1
+    expect (← state.atomically do pure (← get).tunnels.isEmpty)
+      "CONNECT handler did not retire"
+  finally
+    Async.block (Server.drainWire wire)
+  let frames ← requireOk (Frame.decodeAll (← output.get))
+  pure ((← state.atomically get).protocol, frames)
+
+private def expectRejectionReset (handler : ExtendedConnect.Handler) (limit : Nat) : IO Unit := do
+  let (state, frames) ← exerciseConnect handler #[{ id := .maxHeaderListSize, value := limit }]
+    #[] (fun _ _ => pure ())
+  let #[reset] := frames.filter (·.header.streamId == 1)
+    | throw (IO.userError "unsendable rejection did not produce exactly one stream frame")
+  expectEq reset.header.frameType FrameType.rstStream "unsendable rejection omitted RST_STREAM"
+  expectEq (← requireOk (RstStream.decode reset)) ErrorCode.internalError
+    "unsendable rejection returned the wrong stream error"
+  expect ((Connection.stream? state 1).any (fun s => s.phase == .closed && s.locallyReset))
+    "rejected CONNECT still occupies a stream after handler retirement"
+
+private def testUnsendableRejection : IO Unit := do
+  let fields := Headers.singleton "x-reason" "denied"
+  let response ← requireOk <| ExtendedConnect.encodeResponse { status := 403, headers := fields }
+  expectEq response.listSize 88 "fixture must exceed the peer's 64-byte header limit"
+  expectRejectionReset (fun _ => pure (.reject { status := 403, headers := fields })) 64
+  -- Neither the acceptance nor its fallback 500 fits.
+  expectRejectionReset (fun _ => pure (.accept { run := fun _ => pure () })) 32
+
+private def awaitTunnelTask (task : AsyncTask α) : IO α := do
+  unless ← Server.waitTaskFinishedWithinIO task 3000 do
+    IO.cancel task
+    throw (IO.userError "server tunnel operation did not complete")
+  task.block
+
+private def awaitTunnelResult (operation : Async (Except Error α)) : IO α := do
+  requireOk (← awaitTunnelTask (← Async.toIO operation))
+
+private def testBufferedDataAfterPruning : IO Unit := do
+  let payload := "buffer until the stream is pruned".toUTF8
+  let data : Frame := {
+    header := { frameType := .data, streamId := 1, length := payload.size,
+                flags := FrameFlag.endStream }
+    payload
+  }
+  let accepted ← IO.mkRef (none : Option ExtendedConnect.Tunnel)
+  let release ← IO.Promise.new
+  let handler : ExtendedConnect.Handler := fun _ => pure (.accept {
+    run := fun tunnel => do
+      accepted.set (some tunnel)
+      discard <| Async.ofTask release.result?
+  })
+  let (state, frames) ← exerciseConnect handler #[] #[data] fun context applications => do
+    try
+      for _ in [:3000] do
+        if (← accepted.get).isSome then break
+        IO.sleep 1
+      let some tunnel ← accepted.get | throw (IO.userError "server did not accept CONNECT")
+      -- The peer's END_STREAM was processed before either closeSend call.
+      awaitTunnelResult tunnel.closeSend
+      awaitTunnelResult tunnel.closeSend
+      awaitTunnelResult tunnel.wait
+      let fields := Headers.empty |>.insert ":method" "GET" |>.insert ":scheme" "http"
+        |>.insert ":authority" "localhost" |>.insert ":path" "/"
+      let (_, _, #[getRequest]) ← requireOk <|
+        Connection.openStream (Connection.initial .client) fields true
+        | throw (IO.userError "expected one GET frame")
+      for i in [:257] do
+        let request := { getRequest with
+          header := { getRequest.header with streamId := 3 + 2 * i } }
+        let bytes ← requireOk (Frame.encode request)
+        requireOk (← Server.processPlaintext context applications bytes)
+      let protocol := (← context.state.atomically get).protocol
+      expect (Connection.stream? protocol 1).isNone "CONNECT stream was not pruned"
+      expectEq (← awaitTunnelResult tunnel.recv?) (some payload)
+        "pruning discarded buffered server DATA"
+      expectEq (← awaitTunnelResult tunnel.recv?) none "missing server tunnel EOF"
+    finally
+      release.resolve ()
+  expect (state.streams.all (·.phase == .closed)) "server left a stream open"
+  expectEq (frames.filter (·.header.frameType == .headers)).size 258
+    "server did not respond to each request"
+  let #[ending] := frames.filter (·.header.frameType == .data)
+    | throw (IO.userError "repeated closeSend must emit exactly one DATA frame")
+  expect (ending.header.streamId == 1 && ending.payload.isEmpty &&
+    FrameFlag.has ending.header.flags FrameFlag.endStream) "missing server END_STREAM"
+  let #[credit] := frames.filter (·.header.frameType == .windowUpdate)
+    | throw (IO.userError "only connection credit should be returned for closed-stream DATA")
+  expectEq credit.header.streamId 0 "pruned tunnel emitted a stream WINDOW_UPDATE"
+  expectEq (← requireOk (WindowUpdate.decode credit)) payload.size "incorrect connection credit"
+
+private def oneByteData (endStream : Bool) : Frame := {
+  header := { frameType := .data, streamId := 1, length := 1,
+              flags := if endStream then FrameFlag.endStream else 0 }
+  payload := "x".toUTF8
+}
+
+private def peerCancel := Error.stream 1 .cancel "peer reset the HTTP/2 stream"
+
+private def expectStreamFailure (result : Except Error α) (expected : Error) : IO Unit := do
+  let .error error := result | throw (IO.userError "failed tunnel reported success")
+  expectEq error expected s!"expected {expected.message}, got {error.message}"
+
+/-- Start receiving and immediately half-close. Only join the receive after
+the handler has retired, so it cannot keep the tunnel alive for dispatch. -/
+private def testOpeningData (endStream : Bool) : IO Unit := do
+  let result ← IO.mkRef none
+  let handler : ExtendedConnect.Handler := fun _ => pure (.accept {
+    run := fun tunnel => do
+      let receiver ← Async.toIO tunnel.recv?
+      let closed ← tunnel.closeSend
+      result.set (some (tunnel, receiver, closed))
+  })
+  discard <| exerciseConnect handler #[] #[oneByteData endStream] (fun _ _ => pure ())
+  let some (tunnel, receiver, closed) ← result.get
+    | throw (IO.userError "opening DATA handler did not finish closeSend")
+  requireOk closed
+  expectEq (← requireOk (← awaitTunnelTask receiver)) (some "x".toUTF8)
+    "handler retirement lost DATA from the CONNECT read"
+  if endStream then
+    expectEq (← awaitTunnelResult tunnel.recv?) none "handler retirement lost CONNECT EOF"
+    awaitTunnelResult tunnel.wait
+  else
+    expectStreamFailure (← awaitTunnelTask (← Async.toIO tunnel.recv?))
+      (Error.stream 1 .cancel "tunnel application completed")
+
+private def testOpeningFailure (last : Frame) : IO Unit := do
+  let entered ← IO.mkRef false
+  let handler : ExtendedConnect.Handler := fun _ => do
+    entered.set true
+    pure (.reject { status := 403 })
+  discard <| exerciseConnect handler #[] #[oneByteData false, last] (fun _ _ => pure ())
+  expect (!(← entered.get)) "handler ran for a CONNECT that failed in its opening read"
+
+private def checkCommittedData (context : Server.ConnectionContext)
+    (accepted : IO.Ref (Option ExtendedConnect.Tunnel)) (expected : Error)
+    (commit : Server.TunnelOwner → IO Unit) : IO Unit := do
+  for _ in [:3000] do
+    if (← accepted.get).isSome then break
+    IO.sleep 1
+  let some tunnel ← accepted.get | throw (IO.userError "server did not accept CONNECT")
+  let #[stream] ← context.state.atomically do pure (← get).tunnels
+    | throw (IO.userError "expected one active tunnel")
+  let waiter ← Async.toIO tunnel.wait
+  let receiver ← Async.toIO tunnel.recv?
+  expect (!(← IO.hasFinished waiter) && !(← IO.hasFinished receiver))
+    "tunnel completed before DATA and the stream error"
+  commit stream.owner
+  expectEq (← requireOk (← awaitTunnelTask receiver)) (some "x".toUTF8)
+    "lost committed DATA preceding a stream error"
+  expectStreamFailure (← awaitTunnelTask (← Async.toIO tunnel.recv?)) expected
+  expectStreamFailure (← awaitTunnelTask waiter) expected
+  expectStreamFailure (← awaitTunnelTask (← Async.toIO tunnel.wait)) expected
+
+/-- Let the handler return immediately after closeSend, and finish retirement
+before dispatching any remaining events from the same read. -/
+private def testFailureBeforeCloseSend (last : Frame) (expected : Error) : IO Unit := do
+  let bytes ← requireOk (Frame.encodeBatch #[oneByteData false, last])
+  let accepted ← IO.mkRef (none : Option ExtendedConnect.Tunnel)
+  let close ← IO.Promise.new
+  let closed ← IO.mkRef (none : Option (Except Error Unit))
+  let handler : ExtendedConnect.Handler := fun _ => pure (.accept {
+    run := fun tunnel => do
+      accepted.set (some tunnel)
+      discard <| Async.ofTask close.result?
+      closed.set (some (← tunnel.closeSend))
+  })
+  discard <| exerciseConnect handler #[] #[] fun context applications => do
+    try
+      checkCommittedData context accepted expected fun owner => do
+        let some task ← owner.task.get | throw (IO.userError "missing CONNECT handler")
+        let committed ← requireOk (← Server.commitPlaintext context bytes)
+        close.resolve ()
+        awaitTunnelTask task
+        let some result ← closed.get | throw (IO.userError "handler did not call closeSend")
+        expectStreamFailure result expected
+        expect (← Server.dispatchEvents context applications committed).isNone
+          "committed stream failure caused a connection error"
+    finally
+      close.resolve ()
+
+/-- Deliver the peer's END_STREAM while the server's END_STREAM is in the
+transport. A failed write must reach both the waiter and every closeSend. -/
+private def testFailedEndStreamWrite : IO Unit := do
+  let ending ← requireOk <| Frame.encode {
+    header := { frameType := .data, streamId := 1, length := 0, flags := FrameFlag.endStream }
+    payload := .empty
+  }
+  let entered ← IO.Promise.new
+  let release ← IO.Promise.new
+  let failure := "END_STREAM write failed"
+  let write : ByteArray → Async Unit := fun bytes => do
+    if bytes == ending then
+      entered.resolve ()
+      discard <| Async.ofTask release.result?
+      throw (IO.userError failure)
+  let results : IO.Promise (Array (Except Error Unit)) ← IO.Promise.new
+  let handler : ExtendedConnect.Handler := fun _ => pure (.accept {
+    run := fun tunnel => do
+      let waiter ← Async.toIO tunnel.wait
+      let first ← tunnel.closeSend
+      let again ← tunnel.closeSend
+      results.resolve #[← Async.ofAsyncTask waiter, first, again]
+  })
+  discard <| exerciseConnect handler #[] #[] (write := write) fun context applications => do
+    try
+      for _ in [:3000] do
+        if ← entered.isResolved then break
+        IO.sleep 1
+      expect (← entered.isResolved) "server did not start writing END_STREAM"
+      requireOk (← Server.processPlaintext context applications ending)
+      let #[tunnel] ← context.state.atomically do pure (← get).tunnels
+        | throw (IO.userError "missing tunnel during END_STREAM write")
+      expect (tunnel.recvClosed && !(← tunnel.owner.terminalSignal.isResolved))
+        "peer END_STREAM completed the tunnel before the local write finished"
+    finally
+      release.resolve ()
+  expect (← results.isResolved) "tunnel handler did not report its results"
+  for result in results.result!.get do
+    let .error error := result | throw (IO.userError "failed END_STREAM reported success")
+    expectEq error.message failure "tunnel lost the END_STREAM write failure"
+
+private def waitForSettingsAck (wire : Server.Wire) : IO Unit := do
+  for _ in [:3000] do
+    if (← wire.budget.snapshot).items == 0 then break
+    IO.sleep 1
+  expectEq (← wire.budget.snapshot).items 0 "SETTINGS acknowledgement stalled"
+
+/-- Hold the acceptance HEADERS in the only writer slot. -/
+private def exerciseOccupiedWriter (run : ExtendedConnect.Tunnel → Async Unit)
+    (check : Server.ConnectionContext → Server.Applications → IO Unit) : IO Unit := do
+  let accept ← IO.Promise.new
+  let entered ← IO.Promise.new
+  let release ← IO.Promise.new
+  let write : ByteArray → Async Unit := fun bytes => do
+    if let .ok #[frame] := Frame.decodeAll bytes then
+      if frame.header.frameType == .headers then
+        entered.resolve ()
+        discard <| Async.ofTask release.result?
+  let handler : ExtendedConnect.Handler := fun _ => do
+    discard <| Async.ofTask accept.result?
+    pure (.accept { run := fun tunnel => do
+      discard <| Async.ofTask entered.result?
+      run tunnel })
+  discard <| exerciseConnect handler #[] #[] (write := write) (limits := { maxItems := 1 })
+    fun context applications => do
+      try
+        -- Let the SETTINGS acknowledgement leave the FIFO before accepting.
+        waitForSettingsAck context.wire
+        accept.resolve ()
+        check context applications
+      finally
+        release.resolve ()
+
+/-- The END_STREAM admission error must outlive the handler that attempted
+the half-close. -/
+private def testFailedEndStreamAdmission : IO Unit := do
+  let results ← IO.mkRef (none : Option (ExtendedConnect.Tunnel × Except Error Unit × Except Error Unit))
+  let run := fun (tunnel : ExtendedConnect.Tunnel) => do
+    let waiter ← Async.toIO tunnel.wait
+    let first ← tunnel.closeSend
+    results.set (some (tunnel, first, ← Async.ofAsyncTask waiter))
+  exerciseOccupiedWriter run fun context _ => do
+    for _ in [:3000] do
+      if (← results.get).isSome then break
+      IO.sleep 1
+    expect (← results.get).isSome "END_STREAM admission failure stranded the pending waiter"
+    expectEq (← context.wire.budget.snapshot).rejected 1 "expected one rejected END_STREAM"
+  let some (tunnel, first, waited) ← results.get | throw (IO.userError "missing tunnel results")
+  let later ← Async.toIO do pure (← tunnel.wait, ← tunnel.closeSend)
+  expect (← Server.waitTaskFinishedWithinIO later 3000) "retired tunnel lost its terminal signal"
+  let (future, again) ← later.block
+  for result in [first, waited, future, again] do
+    let .error error := result | throw (IO.userError "rejected END_STREAM reported success")
+    expectEq error (Error.localInput "HTTP/2 writer queue capacity exceeded")
+      "tunnel lost the END_STREAM admission error"
+
+/-- A rejected automatic connection WINDOW_UPDATE still leaves DATA and
+RST_STREAM committed to the tunnel, even when shutdown follows immediately. -/
+private def testFailedCreditAdmission : IO Unit := do
+  let reset ← requireOk (RstStream.frame 1 .cancel)
+  let bytes ← requireOk (Frame.encodeBatch #[oneByteData false, reset])
+  let accepted ← IO.mkRef (none : Option ExtendedConnect.Tunnel)
+  let release ← IO.Promise.new
+  let run : ExtendedConnect.Tunnel → Async Unit := fun tunnel => do
+    accepted.set (some tunnel)
+    discard <| Async.ofTask release.result?
+  exerciseOccupiedWriter run fun context applications => do
+    try
+      checkCommittedData context accepted peerCancel fun owner => do
+        expectEq (← context.wire.budget.snapshot).items 1 "writer slot was not occupied"
+        let .error failure ← Server.processPlaintext context applications bytes
+          | throw (IO.userError "automatic WINDOW_UPDATE admission succeeded")
+        expectEq failure (Error.connection .internalError "HTTP/2 writer queue capacity exceeded")
+          "wrong connection error on WINDOW_UPDATE admission failure"
+        expectEq (← context.wire.budget.snapshot).rejected 1 "expected one rejected WINDOW_UPDATE"
+        Server.failTunnelOwner owner failure true
+    finally
+      release.resolve ()
+
+/-- The keepalive PING occupies the only writer slot. Failure to enqueue an
+automatic WINDOW_UPDATE, the 501 response or its reset must not skip the ACK. -/
+private def testDispatchAfterWriteFailure (limit : Nat) (withData : Bool) : IO Unit := do
+  let ping ← requireOk (Ping.frame Server.keepalivePayload)
+  let pingBytes ← requireOk (Frame.encode ping)
+  let release ← IO.Promise.new
+  let write : ByteArray → Async Unit := fun bytes => do
+    if bytes == pingBytes then discard <| Async.ofTask release.result?
+  let state ← Std.Mutex.new (Server.newManagedState {} {})
+  let stopToken ← Std.CancellationToken.new
+  let wire ← Server.startWire write { maxItems := 1 } stopToken (fun _ => pure ())
+  let context : Server.ConnectionContext := { state, wire, stopToken }
+  try
+    let settings ← requireOk <| Settings.frame #[{ id := .maxHeaderListSize, value := limit }]
+    let hello ← requireOk (Frame.encode settings)
+    requireOk (← Server.processPlaintext context {} (connectionPreface ++ hello))
+    waitForSettingsAck wire
+    expect (← Server.emitKeepalivePing context) "keepalive PING was not admitted"
+    expectEq (← wire.budget.snapshot).items 1 "keepalive PING did not occupy the writer"
+    expectEq (← state.atomically get).pendingPing (some Server.keepalivePayload)
+      "keepalive PING was not pending"
+    let fields := Headers.empty |>.insert ":method" "POST" |>.insert ":scheme" "http"
+      |>.insert ":authority" "localhost" |>.insert ":path" "/"
+    let (_, _, headers) ← requireOk <|
+      Connection.openStream (Connection.initial .client) fields (!withData)
+    let data := if withData then #[oneByteData true] else #[]
+    let ack ← requireOk (Ping.frame Server.keepalivePayload true)
+    let bytes ← requireOk (Frame.encodeBatch (headers ++ data ++ #[ack]))
+    let .error failure ← Server.processPlaintext context {} bytes
+      | throw (IO.userError "POST succeeded with a full writer")
+    expectEq failure (Error.connection .internalError "HTTP/2 writer queue capacity exceeded")
+      "deferred POST dispatch lost the original admission error"
+    expect (← state.atomically get).pendingPing.isNone "POST failure prevented PING ACK dispatch"
+  finally
+    release.resolve ()
+    Async.block (Server.drainWire wire)
+
 def testKeepaliveTimeout : IO Unit := do
   let server <- Server.serveApplications {} {
     address := Server.loopback 0
@@ -350,6 +716,21 @@ def run : IO Unit := do
   testDefaultResourceSettings
   testOversizedHeaderRejectedBeforePayload
   testMalformedRequestIsStreamScoped
+  testUnsendableRejection
+  testBufferedDataAfterPruning
+  testOpeningData false
+  testOpeningData true
+  testOpeningFailure (← requireOk (RstStream.frame 1 .cancel))
+  testOpeningFailure (← requireOk (WindowUpdate.frame 1 2147483647))
+  testFailureBeforeCloseSend (← requireOk (RstStream.frame 1 .cancel)) peerCancel
+  testFailureBeforeCloseSend (← requireOk (WindowUpdate.frame 1 2147483647))
+    (Error.stream 1 .flowControlError "stream send window overflowed")
+  testFailedEndStreamWrite
+  testFailedEndStreamAdmission
+  testFailedCreditAdmission
+  testDispatchAfterWriteFailure 32 true
+  testDispatchAfterWriteFailure 32 false
+  testDispatchAfterWriteFailure 4096 false
   testKeepaliveTimeout
   testStalledTunnelWrite
   testConcurrentWriterFailure

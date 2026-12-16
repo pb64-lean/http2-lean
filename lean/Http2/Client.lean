@@ -71,18 +71,21 @@ def close (bootstrap : TlsBootstrap) : Async Unit :=
 
 end TlsBootstrap
 
+private structure OutboundTicket where
+  completion : IO.Promise (Except IO.Error Unit)
+
+/-- All access is serialized by the connection mutex. The handle owns unread
+data and the final outcome even after the connection removes the live entry. -/
 private structure TunnelHandleState where
-  inbound : Array ByteArray := #[]
-  terminal? : Option (Except Error Unit) := none
+  inbound : Std.Queue ByteArray := ∅
+  response : Option ExtendedConnect.Response := none
+  failure : Option Error := none
+  sendEnd : Option OutboundTicket := none
+  recvClosed : Bool := false
 
 private structure TunnelRecord where
   streamId : Nat
   handle : IO.Ref TunnelHandleState
-  inbound : Array ByteArray := #[]
-  response : Option ExtendedConnect.Response := none
-  failure : Option Error := none
-  sendClosed : Bool := false
-  recvClosed : Bool := false
 
 private structure State where
   protocol : Http2.Connection.State
@@ -144,34 +147,26 @@ private def findTunnel? (tunnels : Array TunnelRecord) (streamId : Nat) :
     Option TunnelRecord :=
   tunnels.find? fun tunnel => tunnel.streamId == streamId
 
-private def replaceTunnel (tunnels : Array TunnelRecord) (tunnel : TunnelRecord) :
-    Array TunnelRecord :=
-  (tunnels.filter fun current => current.streamId != tunnel.streamId).push tunnel
+private def removeTunnel (state : State) (streamId : Nat) : State :=
+  { state with tunnels := state.tunnels.filter (·.streamId != streamId) }
 
-private def removeTunnel (tunnels : Array TunnelRecord) (streamId : Nat) :
-    Array TunnelRecord :=
-  tunnels.filter fun tunnel => tunnel.streamId != streamId
+private def updateTunnel (state : State) (streamId : Nat) (handle : IO.Ref TunnelHandleState)
+    (tunnel : TunnelHandleState) : BaseIO State := do
+  handle.set tunnel
+  if tunnel.sendEnd.isSome && tunnel.recvClosed then
+    return removeTunnel state streamId
+  return state
 
-private def failTunnelRecord (error : Error) (tunnel : TunnelRecord) : TunnelRecord :=
-  if tunnel.failure.isSome then tunnel else { tunnel with failure := some error }
-
-private def retireTunnelRecord (tunnel : TunnelRecord)
-    (result : Except Error Unit) : BaseIO Unit := do
-  tunnel.handle.modify fun retained =>
-    if retained.terminal?.isSome then retained
-    else { inbound := tunnel.inbound, terminal? := some result }
-
-private def failState (state : State) (error : Error) : State := {
-  state with
-  dead := some (state.dead.getD error)
-  tunnels := state.tunnels.map (failTunnelRecord error)
-}
+private def failState (state : State) (error : Error) : BaseIO State := do
+  for record in state.tunnels do
+    record.handle.modify fun tunnel => { tunnel with failure := some error }
+  return { state with dead := some (state.dead.getD error), tunnels := #[] }
 
 private def wake (connection : Connection) : BaseIO Unit :=
   connection.wakeup.notify
 
 private def failConnection (connection : Connection) (error : Error) : IO Unit := do
-  connection.state.atomically do modify fun state => failState state error
+  connection.state.atomically do set (← failState (← get) error)
   wake connection
 
 private def poisonWriter (connection : Connection) (error : IO.Error) : BaseIO Unit := do
@@ -195,19 +190,11 @@ private def enqueueBytes (connection : Connection) (bytes : ByteArray) : BaseIO 
     else
       poisonWriter connection (IO.userError "HTTP/2 writer queue capacity exceeded")
 
-private def enqueueFrame (connection : Connection) (frame : Frame) : BaseIO Unit := do
-  match Frame.encode frame with
-  | .ok bytes => enqueueBytes connection bytes
-  | .error _ => pure ()
-
 private def enqueueFrames (connection : Connection) (frames : Array Frame) : BaseIO Unit := do
   unless frames.isEmpty do
     match Frame.encodeBatch frames with
     | .ok bytes => enqueueBytes connection bytes
-    | .error _ => pure ()
-
-private structure OutboundTicket where
-  completion : IO.Promise (Except IO.Error Unit)
+    | .error error => poisonWriter connection (IO.userError error.message)
 
 private def enqueueBytesAcknowledged (connection : Connection) (bytes : ByteArray) :
     IO (Except Error OutboundTicket) := do
@@ -279,171 +266,89 @@ private def asyncTaskSelector (task : AsyncTask α) : Selector α := {
 private def streamError (streamId : Nat) (code : ErrorCode) (message : String) : Error :=
   Error.stream streamId code message
 
-private def resetTunnelState (state : State) (streamId : Nat) (code : ErrorCode)
-    (error : Error) : State × Array Frame :=
-  let tunnels := match findTunnel? state.tunnels streamId with
-    | none => state.tunnels
-    | some tunnel => replaceTunnel state.tunnels (failTunnelRecord error tunnel)
-  match Http2.Connection.resetStream state.protocol streamId code with
-  | .ok (protocol, some frame) => ({ state with protocol, tunnels }, #[frame])
-  | .ok (protocol, none) => ({ state with protocol, tunnels }, #[])
-  | .error _ => ({ state with tunnels }, #[])
-
-private def failTunnelProtocol (state : State) (streamId : Nat) (message : String) :
+private def resetTunnel (state : State) (streamId : Nat) (code : ErrorCode) :
     State × Array Frame :=
-  resetTunnelState state streamId .protocolError
-    (streamError streamId .protocolError message)
+  let state := removeTunnel state streamId
+  match Http2.Connection.resetStream state.protocol streamId code with
+  | .ok (protocol, frame?) => ({ state with protocol }, frame?.toArray)
+  | .error _ => (state, #[])
 
-private def handleHeadersEvent (state : State) (streamId : Nat) (headers : Headers)
-    (endStream : Bool) : State × Array Frame :=
-  match findTunnel? state.tunnels streamId with
-  | none => (state, #[])
-  | some tunnel =>
-      if tunnel.failure.isSome || tunnel.response.isSome then
-        failTunnelProtocol state streamId
-          "peer sent HEADERS after the extended CONNECT final response"
-      else
-        match ExtendedConnect.decodeResponse headers with
-        | .error error => failTunnelProtocol state streamId error.message
-        | .ok response =>
-            if response.status < 200 then
-              if endStream then
-                failTunnelProtocol state streamId
-                  "peer ended an extended CONNECT stream with an informational response"
-              else (state, #[])
-            else
-              let tunnel := { tunnel with response := some response, recvClosed := endStream }
-              ({ state with tunnels := replaceTunnel state.tunnels tunnel }, #[])
-
-private def handleDataEvent (state : State) (streamId : Nat) (bytes : ByteArray)
-    (endStream : Bool) : Except Error (State × Array Frame) := do
-  let some tunnel := findTunnel? state.tunnels streamId | return (state, #[])
-  if tunnel.failure.isSome then return (state, #[])
-  let some response := tunnel.response
-    | return failTunnelProtocol state streamId
-        "peer sent DATA before the extended CONNECT final response"
-  if !ExtendedConnect.isSuccess response then
-    let (protocol, credit) ← Http2.Connection.acknowledgeData
-      state.protocol streamId bytes.size
-    let tunnel := { tunnel with recvClosed := tunnel.recvClosed || endStream }
-    pure ({ state with protocol, tunnels := replaceTunnel state.tunnels tunnel }, credit)
-  else if tunnel.recvClosed then
-    pure (failTunnelProtocol state streamId
-      "peer sent DATA after END_STREAM on an extended CONNECT tunnel")
-  else
-    let tunnel := {
-      tunnel with
-      inbound := if bytes.isEmpty then tunnel.inbound else tunnel.inbound.push bytes
-      recvClosed := endStream
-    }
-    pure ({ state with tunnels := replaceTunnel state.tunnels tunnel }, #[])
+private def failTunnel (state : State) (streamId : Nat) (error : Error) : BaseIO State := do
+  let some record := findTunnel? state.tunnels streamId | return state
+  record.handle.modify fun tunnel => { tunnel with failure := some error }
+  return removeTunnel state streamId
 
 private def handleEvent (state : State) (event : Http2.Connection.Event) :
-    Except Error (State × Array Frame) := do
+    BaseIO (State × Array Frame) := do
   match event with
-  | .headers streamId headers endStream _ =>
-      pure (handleHeadersEvent state streamId headers endStream)
-  | .data streamId bytes endStream => handleDataEvent state streamId bytes endStream
+  | .headers streamId headers endStream trailers =>
+      let some record := findTunnel? state.tunnels streamId | return (state, #[])
+      -- The protocol validates trailers. They never replace a final response.
+      if trailers then return (state, #[])
+      match ExtendedConnect.decodeResponse headers with
+      | .error error =>
+          let failure := streamError streamId .protocolError error.message
+          record.handle.modify fun tunnel => { tunnel with failure := some failure }
+          return resetTunnel state streamId .protocolError
+      | .ok response =>
+          if response.status < 200 then return (state, #[])
+          record.handle.modify fun tunnel =>
+            { tunnel with response := some response, recvClosed := endStream }
+          -- Free capacity before waking openers. A rejection has no application
+          -- reader, so discard its body and trailers, including coalesced events.
+          if !ExtendedConnect.isSuccess response then return resetTunnel state streamId .cancel
+          return (state, #[])
+  | .data streamId bytes endStream =>
+      -- Connection has already checked the final response and END_STREAM
+      -- sequencing and restored connection-level flow-control credit.
+      let some record := findTunnel? state.tunnels streamId | return (state, #[])
+      let tunnel ← record.handle.get
+      let inbound := if bytes.isEmpty then tunnel.inbound else tunnel.inbound.enqueue bytes
+      let state ← updateTunnel state streamId record.handle
+        { tunnel with inbound, recvClosed := endStream }
+      return (state, #[])
   | .reset streamId code =>
       let error := streamError streamId code
         s!"peer reset extended CONNECT stream with HTTP/2 error {code.toNat}"
-      let tunnels := match findTunnel? state.tunnels streamId with
-        | none => state.tunnels
-        | some tunnel =>
-            -- A final unsuccessful response can be followed by
-            -- RST_STREAM(NO_ERROR) when the peer declines the request body.
-            -- Preserve the response so opening reports an HTTP rejection.
-            if code == .noError && tunnel.response.any (fun response =>
-                !ExtendedConnect.isSuccess response) then
-              state.tunnels
-            else
-              replaceTunnel state.tunnels (failTunnelRecord error tunnel)
-      pure ({ state with tunnels }, #[])
+      return (← failTunnel state streamId error, #[])
   | .streamError streamId code message =>
-      let error := streamError streamId code message
-      let tunnels := match findTunnel? state.tunnels streamId with
-        | none => state.tunnels
-        | some tunnel => replaceTunnel state.tunnels (failTunnelRecord error tunnel)
-      pure ({ state with tunnels }, #[])
+      return (← failTunnel state streamId (streamError streamId code message), #[])
   | .goAway lastStreamId code _ =>
-      let tunnels := state.tunnels.map fun tunnel =>
-        if tunnel.streamId > lastStreamId then
-          failTunnelRecord (streamError tunnel.streamId .refusedStream
-            s!"peer GOAWAY excluded stream {tunnel.streamId} with error {code.toNat}") tunnel
-        else tunnel
-      pure ({ state with tunnels }, #[])
+      let tunnels ← state.tunnels.filterM fun record => do
+        if record.streamId <= lastStreamId then return true
+        let error := streamError record.streamId .refusedStream
+          s!"peer GOAWAY excluded stream {record.streamId} with error {code.toNat}"
+        record.handle.modify fun tunnel => { tunnel with failure := some error }
+        return false
+      return ({ state with tunnels }, #[])
   | .settingsChanged _ | .settingsAcknowledged | .pingAcknowledged _ | .priority _ =>
-      pure (state, #[])
-
-private structure InboundOutcome where
-  frames : Array Frame := #[]
-  shouldContinue : Bool := true
-
-private def goAwayFor (state : State) (error : Error) : Option Frame :=
-  (GoAway.frame state.protocol.lastPeerStreamId error.code error.message.toUTF8).toOption
+      return (state, #[])
 
 private def processInboundChunk (connection : Connection) (chunk : ByteArray) : IO Bool := do
-  let outcome : InboundOutcome ← connection.state.atomically do
+  let shouldContinue ← connection.state.atomically do
     let initial ← get
-    if initial.dead.isSome then return { shouldContinue := false }
-    match Frame.decodeChunkBounded initial.protocol.decoder chunk
-        initial.protocol.peerKnownLocalSettings.maxFrameSize with
-    | .error error =>
-        let state := failState initial error
-        set state
-        pure {
-          frames := match goAwayFor state error with
-            | some frame => #[frame]
-            | none => #[]
-          shouldContinue := false
-        }
-    | .ok decoded =>
-        let mut state := { initial with
-          protocol := {
-            initial.protocol with decoder := { decoded.state with frames := #[] }
-          }
-        }
-        let mut outbound := #[]
-        let mut keepGoing := true
-        for frame in decoded.state.frames do
-          if !keepGoing then break
-          match Http2.Connection.processFrame state.protocol frame with
-          | .error error =>
-              match error.scope with
-              | .stream streamId =>
-                  let (next, reset) := resetTunnelState state streamId error.code error
-                  state := next
-                  outbound := outbound ++ reset
-              | .localInput | .connection =>
-                  state := failState state error
-                  if let some goAway := goAwayFor state error then
-                    outbound := outbound.push goAway
-                  keepGoing := false
-          | .ok (protocol, automatic, events) =>
-              state := { state with protocol }
-              outbound := outbound ++ automatic
-              for event in events do
-                match handleEvent state event with
-                | .ok (next, frames) =>
-                    state := next
-                    outbound := outbound ++ frames
-                | .error error =>
-                    state := failState state error
-                    if let some goAway := goAwayFor state error then
-                      outbound := outbound.push goAway
-                    keepGoing := false
-                    break
-        if keepGoing then
-          if let some error := decoded.error? then
-            state := failState state error
-            if let some goAway := goAwayFor state error then
-              outbound := outbound.push goAway
-            keepGoing := false
-        set state
-        pure { frames := outbound, shouldContinue := keepGoing }
-  enqueueFrames connection outcome.frames
+    if initial.dead.isSome then return false
+    let result := match Http2.Connection.processBytes initial.protocol chunk with
+      | .ok result => result
+      | .error error => { state := initial.protocol, error? := some error }
+    let mut state := { initial with protocol := result.state }
+    let mut outbound := result.outbound
+    for event in result.events do
+      let (next, frames) ← handleEvent state event
+      state := next
+      outbound := outbound ++ frames
+    if let some error := result.error? then
+      state ← failState state error
+      if let .ok goAway := GoAway.frame state.protocol.lastPeerStreamId error.code error.message.toUTF8 then
+        outbound := outbound.push goAway
+    -- An opener cannot observe new peer settings until their ACK is queued.
+    enqueueFrames connection outbound
+    if let some error ← connection.writerFailure.get then
+      state ← failState state (transportError error)
+    set state
+    return state.dead.isNone
   wake connection
-  pure outcome.shouldContinue
+  return shouldContinue
 
 private inductive ReaderEvent where
   | received (chunk? : Option ByteArray)
@@ -921,15 +826,15 @@ private partial def beginExtendedConnect (connection : Connection) (headers : He
         pure (.error (localCancellation "extended CONNECT opening was cancelled"))
       else beginExtendedConnect connection headers handle cancellation?
 
-private def abandonOpening (connection : Connection) (streamId : Nat) : IO Unit := do
+private def cancelTunnel (connection : Connection) (streamId : Nat) : Async Unit := do
   connection.state.atomically do
     let state ← get
-    let (protocol, reset?) := match Http2.Connection.resetStream
-        state.protocol streamId .cancel with
-      | .ok result => result
-      | .error _ => (state.protocol, none)
-    set { state with protocol, tunnels := removeTunnel state.tunnels streamId }
-    if let some reset := reset? then enqueueFrame connection reset
+    let some record := findTunnel? state.tunnels streamId | return
+    let error := streamError streamId .cancel "extended CONNECT tunnel cancelled locally"
+    record.handle.modify fun tunnel => { tunnel with failure := some error }
+    let (next, reset) := resetTunnel state streamId .cancel
+    set next
+    enqueueFrames connection reset
   wake connection
 
 private inductive OpenStep where
@@ -950,14 +855,9 @@ private partial def sendChunks (connection : Connection) (streamId : Nat)
   if offset >= bytes.size then return .ok ()
   let step : SendStep ← connection.state.atomically do
     let state ← get
-    if let some error := state.dead then return .failed error
-    let some tunnel := findTunnel? state.tunnels streamId
-      | match (← handle.get).terminal? with
-        | some (.error error) => return .failed error
-        | _ => return .failed (streamError streamId .streamClosed
-            "extended CONNECT tunnel is no longer active")
+    let tunnel ← handle.get
     if let some error := tunnel.failure then return .failed error
-    if tunnel.sendClosed then return .failed (streamError streamId .streamClosed
+    if tunnel.sendEnd.isSome then return .failed (streamError streamId .streamClosed
       "send after extended CONNECT closeSend")
     let some stream := state.protocol.streams.find? fun stream => stream.id == streamId
       | return .failed (streamError streamId .streamClosed
@@ -995,127 +895,67 @@ private partial def receiveChunk (connection : Connection) (streamId : Nat)
     Async (Except Error (Option ByteArray)) := do
   let step : ReceiveStep ← connection.state.atomically do
     let state ← get
-    let some tunnel := findTunnel? state.tunnels streamId
-      | let retained ← handle.get
-        match retained.inbound[0]? with
-        | some bytes =>
-            match Http2.Connection.acknowledgeData state.protocol streamId bytes.size with
-            | .error error => return .failed error
-            | .ok (protocol, frames) =>
-                handle.set { retained with
-                  inbound := retained.inbound.extract 1 retained.inbound.size }
-                set { state with protocol }
-                enqueueFrames connection frames
-                return .chunk bytes
-        | none =>
-            match retained.terminal? with
-            | some (.ok ()) => return .done
-            | some (.error error) => return .failed error
-            | none => return .failed (state.dead.getD
-                (streamError streamId .streamClosed
-                  "extended CONNECT tunnel is no longer active"))
-    match tunnel.inbound[0]? with
-    | some bytes =>
-        let tunnel := { tunnel with inbound := tunnel.inbound.extract 1 tunnel.inbound.size }
+    let tunnel ← handle.get
+    if let some (bytes, inbound) := tunnel.inbound.dequeue? then
+      if !tunnel.recvClosed && tunnel.failure.isNone then
         match Http2.Connection.acknowledgeData state.protocol streamId bytes.size with
-        | .error error => pure (.failed error)
+        | .error error => return .failed error
         | .ok (protocol, frames) =>
-            set { state with protocol, tunnels := replaceTunnel state.tunnels tunnel }
+            set { state with protocol }
             enqueueFrames connection frames
-            pure (.chunk bytes)
-    | none =>
-        if let some error := tunnel.failure then pure (.failed error)
-        else if tunnel.recvClosed then pure .done
-        else if let some error := state.dead then pure (.failed error)
-        else pure (.wait (← connection.wakeup.wait))
+      handle.set { tunnel with inbound }
+      return .chunk bytes
+    if let some error := tunnel.failure then return .failed error
+    if tunnel.recvClosed then return .done
+    return .wait (← connection.wakeup.wait)
   match step with
   | .chunk bytes => pure (.ok (some bytes))
   | .done => pure (.ok none)
   | .failed error => pure (.error error)
   | .wait waiter => awaitWaiter waiter; receiveChunk connection streamId handle
 
-private inductive CloseSendStep where
-  | done
-  | sent (ticket : OutboundTicket)
-  | failed (error : Error)
-
 private def closeTunnelSend (connection : Connection) (streamId : Nat)
     (handle : IO.Ref TunnelHandleState) : Async (Except Error Unit) := do
-  let step : CloseSendStep ← connection.state.atomically do
+  let prepared : Except Error OutboundTicket ← connection.state.atomically do
     let state ← get
-    if let some error := state.dead then return .failed error
-    let some tunnel := findTunnel? state.tunnels streamId
-      | match (← handle.get).terminal? with
-        | some (.ok ()) => return .done
-        | some (.error error) => return .failed error
-        | none => return .failed (streamError streamId .streamClosed
-            "extended CONNECT tunnel is no longer active")
-    if let some error := tunnel.failure then return .failed error
-    if tunnel.sendClosed then return .done
+    let tunnel ← handle.get
+    -- Concurrent and later close calls share the one END_STREAM write.
+    if let some ticket := tunnel.sendEnd then return .ok ticket
+    if let some error := tunnel.failure then return .error error
     match Http2.Connection.sendData state.protocol streamId ByteArray.empty true with
-    | .error error => pure (.failed error)
+    | .error error => pure (.error error)
     | .ok (protocol, frames) =>
         match ← enqueueFramesAcknowledged connection frames with
-        | .error error => pure (.failed error)
+        | .error error =>
+            -- Retire the handle before reader cleanup can replace the admission error.
+            set (← failTunnel state streamId error)
+            pure (.error error)
         | .ok ticket =>
-            set { state with
-              protocol
-              tunnels := replaceTunnel state.tunnels { tunnel with sendClosed := true }
-            }
-            pure (.sent ticket)
-  match step with
-  | .done => pure (.ok ())
-  | .failed error => pure (.error error)
-  | .sent ticket =>
-      let result ← awaitOutboundTicket ticket
-      wake connection
-      pure result
-
-private def cancelTunnel (connection : Connection) (streamId : Nat) : Async Unit := do
-  connection.state.atomically do
-    let state ← get
-    let some tunnel := findTunnel? state.tunnels streamId | return
-    if tunnel.failure.isSome || (tunnel.sendClosed && tunnel.recvClosed) then return
-    let error := streamError streamId .cancel "extended CONNECT tunnel cancelled locally"
-    let (protocol, reset?) := match Http2.Connection.resetStream
-        state.protocol streamId .cancel with
-      | .ok result => result
-      | .error _ => (state.protocol, none)
-    set { state with
-      protocol
-      tunnels := replaceTunnel state.tunnels (failTunnelRecord error tunnel)
-    }
-    if let some reset := reset? then enqueueFrame connection reset
+            set (← updateTunnel { state with protocol } streamId handle
+              { tunnel with sendEnd := some ticket })
+            pure (.ok ticket)
   wake connection
+  match prepared with
+  | .error error => pure (.error error)
+  | .ok ticket => awaitOutboundTicket ticket
 
 private inductive WaitStep where
-  | done
+  | closed (ticket : OutboundTicket)
   | wait (waiter : AsyncTask Unit)
   | failed (error : Error)
 
-private partial def waitTunnel (connection : Connection) (streamId : Nat)
-    (handle : IO.Ref TunnelHandleState) : Async (Except Error Unit) := do
+private partial def waitTunnel (connection : Connection) (handle : IO.Ref TunnelHandleState) :
+    Async (Except Error Unit) := do
   let step : WaitStep ← connection.state.atomically do
-    let state ← get
-    let some tunnel := findTunnel? state.tunnels streamId
-      | match (← handle.get).terminal? with
-        | some (.ok ()) => return .done
-        | some (.error error) => return .failed error
-        | none => return .failed (state.dead.getD (streamError streamId .streamClosed
-            "extended CONNECT tunnel is no longer active"))
-    if let some error := tunnel.failure then
-      retireTunnelRecord tunnel (.error error)
-      set { state with tunnels := removeTunnel state.tunnels streamId }
-      pure (.failed error)
-    else if tunnel.sendClosed && tunnel.recvClosed then
-      retireTunnelRecord tunnel (.ok ())
-      set { state with tunnels := removeTunnel state.tunnels streamId }
-      pure .done
-    else pure (.wait (← connection.wakeup.wait))
+    let tunnel ← handle.get
+    if let some error := tunnel.failure then return .failed error
+    if tunnel.recvClosed then
+      if let some ticket := tunnel.sendEnd then return .closed ticket
+    return .wait (← connection.wakeup.wait)
   match step with
-  | .done => pure (.ok ())
+  | .closed ticket => awaitOutboundTicket ticket
   | .failed error => pure (.error error)
-  | .wait waiter => awaitWaiter waiter; waitTunnel connection streamId handle
+  | .wait waiter => awaitWaiter waiter; waitTunnel connection handle
 
 private def makeTunnel (connection : Connection) (streamId : Nat)
     (handle : IO.Ref TunnelHandleState) : ExtendedConnect.Tunnel := {
@@ -1123,7 +963,7 @@ private def makeTunnel (connection : Connection) (streamId : Nat)
   recvBytesImpl := receiveChunk connection streamId handle
   closeSendImpl := closeTunnelSend connection streamId handle
   cancelImpl := cancelTunnel connection streamId
-  waitImpl := waitTunnel connection streamId handle
+  waitImpl := waitTunnel connection handle
 }
 
 private partial def awaitResponse (connection : Connection) (streamId : Nat)
@@ -1131,40 +971,26 @@ private partial def awaitResponse (connection : Connection) (streamId : Nat)
     (cancellation? : Option Std.CancellationToken) :
     Async (Except Error ExtendedConnect.OpenResult) := do
   let step : OpenStep ← connection.state.atomically do
-    let state ← get
-    if ← openingCancelled cancellation? then
-      pure .cancelled
-    else match findTunnel? state.tunnels streamId with
-    | none => pure (.failed (state.dead.getD
-        (streamError streamId .streamClosed "extended CONNECT stream is no longer active")))
-    | some tunnel =>
-        if let some error := tunnel.failure then
-          set { state with tunnels := removeTunnel state.tunnels streamId }
-          pure (.failed error)
-        else
-          match tunnel.response with
-          | none => pure (.wait (← connection.wakeup.wait))
-          | some response =>
-              if ExtendedConnect.isSuccess response then pure (.accepted response)
-              else
-                let (protocol, reset?) := match Http2.Connection.resetStream
-                    state.protocol streamId .cancel with
-                  | .ok result => result
-                  | .error _ => (state.protocol, none)
-                set { state with protocol, tunnels := removeTunnel state.tunnels streamId }
-                if let some reset := reset? then enqueueFrame connection reset
-                pure (.rejected response)
+    if ← openingCancelled cancellation? then return .cancelled
+    let tunnel ← handle.get
+    -- A final response commits the opening result. Subsequent DATA and any
+    -- reset belong to the accepted handle, even in the same read.
+    if let some response := tunnel.response then
+      if ExtendedConnect.isSuccess response then return .accepted response
+      return .rejected response
+    if let some error := tunnel.failure then return .failed error
+    return .wait (← connection.wakeup.wait)
   match step with
   | .accepted response =>
       pure (.ok (.accepted response (makeTunnel connection streamId handle)))
   | .rejected response => pure (.ok (.rejected response))
   | .cancelled =>
-      abandonOpening connection streamId
+      cancelTunnel connection streamId
       pure (.error (localCancellation "extended CONNECT opening was cancelled"))
   | .failed error => pure (.error error)
   | .wait waiter =>
       if ← awaitWaiterOrCancel connection waiter cancellation? then
-        abandonOpening connection streamId
+        cancelTunnel connection streamId
         pure (.error (localCancellation "extended CONNECT opening was cancelled"))
       else awaitResponse connection streamId handle cancellation?
 

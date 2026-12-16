@@ -1,6 +1,7 @@
 module
 
 public import Http2.Error
+import Std.Net.Addr
 
 public section
 
@@ -43,6 +44,10 @@ def nameOctets (header : Header) : ByteArray :=
 def valueOctets (header : Header) : ByteArray :=
   header.valueOctets?.getD header.value.toUTF8
 
+/-- Text-based protocol checks must see the bytes HPACK will emit. -/
+def valueMatchesOctets (header : Header) : Bool :=
+  header.valueOctets?.all (· == header.value.toUTF8)
+
 def isTokenCharacter (character : Char) : Bool :=
   let value := character.toNat
   (0x30 <= value && value <= 0x39) ||
@@ -58,16 +63,24 @@ def validFieldName (header : Header) : Bool :=
   header.nameOctets?.isNone && !header.name.isEmpty && header.name.all fun character =>
     character.toLower == character && isTokenCharacter character
 
+/-- RFC 9113 §8.2.2 permits TE only in a request, with the value "trailers". -/
+def validTE (header : Header) (isRequest : Bool) : Bool :=
+  header.name != "te" ||
+    (isRequest && header.valueMatchesOctets && header.value.toLower == "trailers")
+
 private def optionalWhitespace (byte : UInt8) : Bool :=
   byte == 0x20 || byte == 0x09
 
-/-- HTTP field-content syntax, including obs-text octets 0x80..0xff. -/
+/-- Fields interpreted by the protocol must have a faithful text view.
+Other fields can carry arbitrary obs-text octets 0x80..0xff. -/
 def validFieldValue (header : Header) : Bool :=
+  let textual := header.name.startsWith ":" || header.name == "te" ||
+    header.name == "host" || header.name == "content-length"
   let bytes := header.valueOctets.data
-  bytes.all fun byte =>
+  (!textual || header.valueMatchesOctets) &&
+  (bytes.all fun byte =>
     let value := byte.toNat
-    value == 0x09 || (0x20 <= value && value != 0x7f)
-  &&
+    value == 0x09 || (0x20 <= value && value != 0x7f)) &&
   (match bytes.toList with
   | [] => true
   | first :: rest =>
@@ -130,49 +143,94 @@ def validScheme (scheme : String) : Bool :=
       asciiAlpha character || asciiDigit character ||
         character == '+' || character == '-' || character == '.'
 
-private def validPathQueryCharacters : List Char → Bool
+-- RFC 3986 unreserved characters and sub-delimiters.
+private def regNameChar (c : Char) : Bool :=
+  asciiAlpha c || asciiDigit c || "-._~!$&'()*+,;=".contains c
+
+private def validUriCharacters (extra : String) : List Char → Bool
   | [] => true
   | '%' :: high :: low :: rest =>
-      asciiHexDigit high && asciiHexDigit low && validPathQueryCharacters rest
+      asciiHexDigit high && asciiHexDigit low && validUriCharacters extra rest
   | '%' :: _ => false
   | character :: rest =>
-      let unreserved := asciiAlpha character || asciiDigit character ||
-        character == '-' || character == '.' || character == '_' || character == '~'
-      let subDelimiter := character == '!' || character == '$' || character == '&' ||
-        character == '\'' || character == '(' || character == ')' || character == '*' ||
-        character == '+' || character == ',' || character == ';' || character == '='
-      (unreserved || subDelimiter || character == ':' || character == '@' ||
-        character == '/' || character == '?') && validPathQueryCharacters rest
+      (regNameChar character || extra.contains character) && validUriCharacters extra rest
 
 /-- Validate the scheme and path pseudo-fields as one request target. -/
 def valid (method scheme path : String) : Bool :=
   validScheme scheme &&
     if path == "*" then method == "OPTIONS"
     else
-      !path.isEmpty && validPathQueryCharacters path.toList &&
+      !path.isEmpty && validUriCharacters ":@/?" path.toList &&
         if scheme.toLower == "http" || scheme.toLower == "https" then
           path.startsWith "/"
         else true
 
+-- A port follows the host, including the closing bracket of an IP literal.
+-- Keep it as digits so a long port never requires unbounded integer parsing.
+private def splitPort (authority : String) : String × String :=
+  let before := authority.dropEndWhile asciiDigit
+  if before.endsWith ":" then
+    let digits := authority.takeEndWhile asciiDigit
+    let significant := digits.dropWhile '0'
+    let port := if significant.isEmpty && !digits.isEmpty then "0" else significant.toString
+    ((before.dropEnd 1).toString, port)
+  else (authority, "")
+
+private def validIPLiteral (literal : String) : Bool :=
+  if literal.startsWith "v" || literal.startsWith "V" then
+    let version := (literal.drop 1).takeWhile asciiHexDigit
+    let rest := (literal.drop 1).dropWhile asciiHexDigit
+    !version.isEmpty && rest.startsWith "." && !(rest.drop 1).isEmpty &&
+      (rest.drop 1).all (fun c => regNameChar c || c == ':')
+  else
+    literal.all (fun c => asciiHexDigit c || c == ':' || c == '.') &&
+      (Std.Net.IPv6Addr.ofString literal).isSome
+
+-- splitPort removes only a colon followed by decimal digits. Any stray
+-- colon, userinfo, or broken bracket must fail the host grammar itself.
+private def validUriHost (host : String) : Bool :=
+  if host.startsWith "[" && host.endsWith "]" then
+    validIPLiteral ((host.drop 1).dropEnd 1).toString
+  else
+    !host.isEmpty && validUriCharacters "" host.toList
+
 /-- Validate authority constraints imposed by HTTP URI schemes. -/
 def validAuthority (scheme authority : String) : Bool :=
-  let rec validCharacters : List Char → Bool
-    | [] => true
-    | '%' :: high :: low :: rest =>
-        asciiHexDigit high && asciiHexDigit low && validCharacters rest
-    | '%' :: _ => false
-    | character :: rest =>
-        let unreserved := asciiAlpha character || asciiDigit character ||
-          character == '-' || character == '.' || character == '_' || character == '~'
-        let subDelimiter := character == '!' || character == '$' || character == '&' ||
-          character == '\'' || character == '(' || character == ')' || character == '*' ||
-          character == '+' || character == ',' || character == ';' || character == '='
-        (unreserved || subDelimiter || character == ':' || character == '[' ||
-          character == ']' || character == '@') && validCharacters rest
-  !authority.isEmpty && validCharacters authority.toList &&
-    if scheme.toLower == "http" || scheme.toLower == "https" then
-      !authority.any (· == '@')
-    else true
+  if scheme.toLower == "http" || scheme.toLower == "https" then
+    validUriHost (splitPort authority).1
+  else
+    !authority.isEmpty && validUriCharacters ":[]@" authority.toList
+
+/-- Ordinary CONNECT targets require an explicit host and TCP port.
+Extended CONNECT instead uses the authority of its target URI. -/
+def validConnectAuthority (authority : String) : Bool :=
+  let (host, port) := splitPort authority
+  validUriHost host && port.utf8ByteSize <= 5 &&
+    port.toNat?.any (fun n => 0 < n && n <= 65535)
+
+private def normalizedAuthority (scheme : String) (parts : String × String) : String × String :=
+  let (host, port) := parts
+  let isDefault := (scheme.toLower == "http" && port == "80") ||
+    (scheme.toLower == "https" && port == "443")
+  (host.toLower, if isDefault then "" else port)
+
+/-- Validate the single optional Host before applying any scheme-specific
+normalization. Host never includes userinfo, even for non-HTTP schemes. -/
+def validHostFields (headers : Headers) (scheme : String := "")
+    (authority? : Option String := none) : Bool :=
+  match headers.filter (·.name == "host") with
+  | #[] => true
+  | #[host] =>
+      let parts := splitPort host.value
+      host.valueMatchesOctets && validUriHost parts.1 &&
+        authority?.all fun authority =>
+          normalizedAuthority scheme parts == normalizedAuthority scheme (splitPort authority)
+  | _ => false
+
+/-- Compare Host with :authority using case-insensitive hosts and the
+HTTP(S) scheme's default port. Ordinary CONNECT has no default. -/
+def hostMatchesAuthority (headers : Headers) (scheme authority : String) : Bool :=
+  validHostFields headers scheme (some authority)
 
 end RequestTarget
 

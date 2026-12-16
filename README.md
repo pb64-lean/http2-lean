@@ -77,6 +77,11 @@ Connections retain their reader and writer owners until explicit close or
 server shutdown, and tunnel operations surface typed connection-, stream-, and
 local-input failures.
 
+A completed or canceled client tunnel releases its connection entry immediately.
+Calling `wait` is optional. The handle keeps its outcome and any unread DATA,
+so `recv?` delivers buffered bytes before EOF or a reset. Repeated `closeSend`
+calls share one END_STREAM on both endpoints.
+
 ## Bazel module
 
 Consumers declare:
@@ -110,8 +115,9 @@ available when a consumer needs a smaller dependency closure.
 
 ### TLS 1.3
 
-The cooperative sessions use the sans-I/O engines from `tls13-lean` at
-`a7077f00`. Client and server `TlsConfig.cipherSuites` enable AES-128-GCM,
+The cooperative sessions use the sans-I/O engines from
+[`tls13-lean` at `025ec49c`](https://github.com/pb64-lean/tls13-lean/tree/025ec49c68e3a6ef5f1745d3e3e52258b44a54c7).
+Client and server `TlsConfig.cipherSuites` enable AES-128-GCM,
 AES-256-GCM and ChaCha20-Poly1305 by default. The client sends initial
 X25519MLKEM768, X25519 and P-256 key shares and can answer a HelloRetryRequest.
 Both endpoints sample fresh handshake secrets from the OS.
@@ -179,8 +185,10 @@ large application bodies in small acknowledged chunks.
 Writer failure or forced abort discards queued buffers and wakes every caller waiting
 for acknowledgement, including the caller whose write is in flight. A successful
 acknowledgement means the socket write completed. Graceful shutdown stops
-admission before draining. `writerStats` reports current and peak charges and
-rejections. After forced retirement, a charge can remain for an in-flight native
+admission before draining. Each TLS writer reserves a separate slot for one
+`close_notify` record and sends it after all admitted writes. `writerStats`
+reports current and peak charges and rejections for the regular queue, excluding
+that slot. After forced retirement, a charge can remain for an in-flight native
 send whose completion cannot be confirmed.
 
 The pinned `Std.Async.TCP`/libuv API has no full cancel-send operation. The
