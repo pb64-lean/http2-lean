@@ -19,10 +19,10 @@ local_path_override(
 bazel_dep(name = "rules_lean", version = "0.1.0")
 archive_override(
     module_name = "rules_lean",
-    integrity = "sha256-+mvsMahwFY5/WcxE89Gqskio6HCFi1XSWEZonNSISpo=",
-    strip_prefix = "rules_lean-9803f8057d142ca3d652a8ba30f91cc260d05acc",
+    integrity = "sha256-gqaNykmztEYMDSP01ykwB0FV3GUVpvuHs/xKlj4QsfY=",
+    strip_prefix = "rules_lean-adb58bc254ef17660fe151877ec87247eda17756",
     urls = [
-        "https://github.com/pb64-lean/rules_lean/archive/9803f8057d142ca3d652a8ba30f91cc260d05acc.tar.gz",
+        "https://github.com/pb64-lean/rules_lean/archive/adb58bc254ef17660fe151877ec87247eda17756.tar.gz",
     ],
 )
 
